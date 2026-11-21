@@ -1,0 +1,35 @@
+# Build outputs
+/main
+/obj/
+*.o
+*.a
+*.so
+
+# Model data, inputs, and inference outputs
+*.bin
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.cache/
+get-pip.py
+
+# Profiling artifacts
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite
+
+# Local credentials and environment settings
+.env
+.env.*
+!.env.example
+.github-cli/
+.ssh/
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
