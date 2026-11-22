@@ -11,15 +11,16 @@ public:
     // Called on every MPI rank. Join student threads before returning.
     void generate_decode(std::size_t max_new_tokens) const;
 
-private:
-    void forward(const std::vector<std::vector<int>>& input_ids,
-                 const std::vector<int>& positions, std::vector<KVCache>& cache,
-                 Tensor& logits) const;
-
+    // Run a ready batch on this rank's GPU, including prefill and token decoding.
     void decode_batch(const std::vector<std::vector<int>>& input_ids,
                       std::size_t max_new_tokens,
                       Tensor& logits,
                       std::vector<std::vector<int>>& generated_ids) const;
+
+private:
+    void forward(const std::vector<std::vector<int>>& input_ids,
+                 const std::vector<int>& positions, std::vector<KVCache>& cache,
+                 Tensor& logits) const;
 
     int device_;
     ModelLoader loader_;

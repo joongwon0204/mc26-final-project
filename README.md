@@ -81,7 +81,37 @@ NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 64 -v -o obj/gpu-validation
 
 기본 배칭 적용 후에도 같은 64개 요청에서 `0/64` 불일치로 validation을 통과했으며, 생성 토큰과 logits 출력 파일은 요청별 실행 결과와 바이트 단위로 동일했다. 전체 처리 시간은 `101.688292초 → 29.550727초`(약 3.44배), throughput은 `0.629374 → 2.165767 requests/sec`, priority 가중 E2E는 `49.536222초 → 15.697758초`였다. 모델 로딩 시간은 측정에서 제외한다. 이는 GPU 1장·seed 42의 단일 실행 비교이며, 단일 요청의 추론 시간이 3.44배 줄었다는 뜻은 아니다. 배칭 변경 후 GPU ops·레이어 커널의 memcheck 오류·누수와 racecheck 경쟁 상태도 모두 0건이었다.
 
-KV cache 적용 후 같은 조건(최대 배치 8, GPU 1장, seed 42, 64개 요청)에서 `0/64` 불일치로 validation을 통과했다. 생성 토큰과 logits 출력 파일은 KV 적용 전 및 요청별 실행 결과와 모두 바이트 단위로 동일했다. 전체 처리 시간은 `29.550727초 → 12.385267초`(약 2.39배), throughput은 `5.167430 requests/sec`, priority 가중 E2E는 `6.144800초`였다. 모델 로딩 시간은 제외하며, 입력 길이는 제공 데이터 그대로 사용한 단일 실행 결과다. 32토큰 입력·8토큰 출력의 고정 배치별 prefill/decode 시간 측정은 별도 단계다. 요청별 RoPE 위치와 KV cache 추가·Attention 테스트를 포함해 memcheck 오류·누수와 racecheck 경쟁 상태는 모두 0건이었다.
+KV cache 적용 후 같은 조건(최대 배치 8, GPU 1장, seed 42, 64개 요청)에서 `0/64` 불일치로 validation을 통과했다. 생성 토큰과 logits 출력 파일은 KV 적용 전 및 요청별 실행 결과와 모두 바이트 단위로 동일했다. 전체 처리 시간은 `29.550727초 → 12.385267초`(약 2.39배), throughput은 `5.167430 requests/sec`, priority 가중 E2E는 `6.144800초`였다. 모델 로딩 시간은 제외하며, 입력 길이는 제공 데이터 그대로 사용한 단일 실행 결과다. 요청별 RoPE 위치와 KV cache 추가·Attention 테스트를 포함해 memcheck 오류·누수와 racecheck 경쟁 상태는 모두 0건이었다.
+
+### 입력 32토큰·출력 8토큰의 고정 배치 E2E
+
+`tests/batch_latency_test.cu`는 실제 `decode_batch()`를 호출한다. RTX 3090 1장·MPI rank 1개에서 모델을 한 번 로딩하고 배치 크기마다 워밍업 1회 후 3회 측정했다. 제공된 32토큰 입력 38개를 파일 순서대로 사용하며 배치가 38보다 크면 순환해서 재사용한다. 워밍업과 모든 측정에서 생성된 8토큰을 제공 정답과 비교했다.
+
+아래 E2E는 배치 실행 시작부터 모든 요청의 8토큰과 logits가 CPU에 준비되고 KV cache가 해제될 때까지의 벽시계 시간이다. KV 할당·초기화, prefill 1회, 1토큰 decode 7회, CPU argmax와 logits 복사를 포함한다. 모델 로딩·워밍업·요청 수집 대기·정답 검증·파일 저장은 제외한다. 온라인 평가의 도착 시각 기준 E2E에는 큐 대기시간이 추가된다. 서버의 dequeue 상한은 계속 8이며 아래 측정은 준비된 고정 배치를 직접 실행한 결과다.
+
+| 배치 | E2E 평균(초) | 3회 최소–최대(초) | 처리량(requests/sec) |
+|---:|---:|---:|---:|
+| 1 | 0.730456 | 0.726222–0.737928 | 1.369 |
+| 2 | 0.827561 | 0.825817–0.828535 | 2.417 |
+| 4 | 1.113475 | 1.112197–1.114275 | 3.592 |
+| 8 | 1.527536 | 1.526020–1.530277 | 5.237 |
+| 16 | 1.947006 | 1.946183–1.948411 | 8.218 |
+| 32 | 2.668087 | 2.664076–2.673206 | 11.994 |
+| 64 | 3.815975 | 3.813239–3.817600 | 16.772 |
+| 128 | 6.119980 | 6.112548–6.123830 | 20.915 |
+
+```bash
+make
+mpicxx -std=c++17 -O3 -Wall -Wextra -fopenmp -pthread \
+  -Iinclude -I/usr/local/cuda/include -x c++ tests/batch_latency_test.cu -x none \
+  obj/model.o obj/layer.o obj/tensor.o obj/model_loader.o obj/online_env.o \
+  -L/usr/local/cuda/lib64 -Wl,-rpath,/usr/local/cuda/lib64 -lcudart -o obj/batch_latency_test
+OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=n \
+  srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=2 --gres=gpu:1 \
+  --mem=4G --time=00:05:00 mpirun --bind-to none --np 1 \
+  --mca pml ucx --mca osc ucx --mca btl self \
+  ./obj/batch_latency_test obj/batch_latency_32_8.csv
+```
 
 ## DeviceTensor
 
