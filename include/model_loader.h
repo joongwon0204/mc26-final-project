@@ -10,6 +10,7 @@ class ModelLoader {
 public:
     explicit ModelLoader(const std::string& path);
     Tensor load(const std::string& name) const;
+    DeviceTensor load_device(const std::string& name) const;
     bool has(const std::string& name) const { return entries_.count(name) != 0; }
 
 private:

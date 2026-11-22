@@ -44,3 +44,10 @@ Tensor ModelLoader::load(const std::string& name) const {
     if (!f) throw std::runtime_error("truncated tensor: " + name);
     return out;
 }
+
+DeviceTensor ModelLoader::load_device(const std::string& name) const {
+    const Tensor host = load(name);
+    DeviceTensor device(host.shape());
+    device.copy_from_host(host);
+    return device;
+}

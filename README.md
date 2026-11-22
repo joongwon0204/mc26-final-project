@@ -4,17 +4,17 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 
 ## 현재 상태
 
-- 제공된 CPU 뼈대 코드. 추론은 MPI rank 0에서 수행하며 일부 연산에 OpenMP를 사용한다.
+- MPI rank 0이 요청을 하나씩 받아 단일 GPU에서 FP32 모델 추론을 수행한다.
 - `DeviceTensor`는 CUDA 메모리 소유권, CPU↔GPU/동일 GPU 내 복사, reshape, fill/zero를 지원한다.
-- `tensor_ops`의 GPU 오버로드 7개를 구현했다. 레이어와 모델은 아직 CPU 연산을 호출한다.
-- GPU 추론, KV cache, 실제 배치 연산, MPI 요청 분배는 아직 구현하지 않았다.
+- `tensor_ops`의 GPU 오버로드 7개와 GPU Embedding·Attention·MoE를 레이어 및 모델에 연결했다.
+- KV/prefix cache, 실제 배치 연산, MPI 요청 분배는 아직 구현하지 않았다.
 - FP32 가중치 약 14GiB, 입력 길이 6~32토큰, 최대 생성 길이 8토큰.
 
 ## 구현 목표
 
 - [x] GPU 메모리용 `DeviceTensor` 구현
 - [x] 기본 `tensor_ops`의 CUDA 구현 및 CPU 결과 비교
-- [ ] 한 GPU에서 FP32 추론을 구현하고 validation 통과
+- [x] 한 GPU에서 FP32 추론을 구현하고 validation 통과
 - [ ] KV cache 및 실제 배치 연산 구현
 - [ ] 2노드 × 4 GPU에 모델을 복제하는 8-way data parallel inference 구현
 - [ ] 중앙 대기열과 GPU별 배치 실행 및 결과 회수 구현
@@ -31,7 +31,7 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 ```bash
 make
 
-# 단일 GPU 실행 구성. 현재 뼈대 코드는 CPU에서 추론한다.
+# 단일 GPU FP32 추론 및 정답 검증
 NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 1 -v
 
 # 최종 평가 명령
@@ -41,6 +41,35 @@ NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 1 -v
 `run.sh`의 현재 기본값은 1노드·GPU 1장·MPI rank 1개다. 8DP 구현 후 최종 실행 설정을 갱신한다.
 
 모델·입력·정답 데이터는 `/mc/project-data/`에서 읽으며 Git에 포함하지 않는다. 빌드 결과와 Python 가상환경, 프로파일링 바이너리도 제외한다.
+
+## 단일 GPU 추론 경로
+
+`ModelLoader::load_device()`는 가중치를 CPU 임시 버퍼로 읽은 뒤 GPU로 한 번 복사한다. 전체 가중치는 모델 수명 동안 GPU에 상주한다. 모델 초기화 시 MPI local rank와 보이는 GPU 수로 device를 선택하지만, 요청 분배는 아직 rank 0만 담당한다. 현재 실행 기준은 GPU 1장·MPI rank 1개다.
+
+토큰 ID를 GPU로 전달하고 Embedding → DecoderLayer 32개 → 최종 LayerNorm → LM Head를 GPU에서 계산한다. 레이어 입출력은 2차원 `DeviceTensor`이며 hidden state와 Q/K/V, expert 입력·출력은 GPU에 유지한다. 최종 logits는 CPU로 복사해 기존 greedy argmax·EOS 처리와 채점 출력 형식을 사용한다.
+
+Attention은 causal mask·GQA·sliding window를 적용한 점수를 공유 메모리에 보관하고 softmax와 V 가중합을 계산한다. MoE는 GPU에서 점수를 반올림하고 기존 tie 규칙으로 expert 2개를 선택한다. GPU routing 결과에서 expert별 토큰 수 16개(64바이트)만 CPU로 가져와 실행 크기를 정하고, 입력 gather·expert MLP·0.5/0.5 combine은 GPU에서 실행한다. Expert는 번호 순서대로 실행해 누적 순서를 유지한다.
+
+이 버전은 정확도 확인을 위한 기준 구현이다. 요청별로 최대 8번 전체 prefix를 재계산하며, KV cache와 배치 추론은 다음 단계다.
+
+GPU 연산은 각 함수당 구현 하나만 사용한다. MoE의 반올림 경계에서 expert 선택이 바뀌지 않도록 CPU 기준의 FP32 누적 순서를 유지한다. 실행 코드는 과제에서 수정 가능한 원본 파일에만 두고, 테스트만 `tests/`에 별도로 둔다.
+
+```bash
+make
+/usr/local/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xcompiler=-fopenmp \
+  -Iinclude tests/layer_ops_test.cu obj/tensor.o obj/layer.o obj/model_loader.o -o obj/layer_ops_test
+srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 --time=00:05:00 \
+  /usr/local/cuda/bin/compute-sanitizer --tool memcheck --leak-check full \
+  --error-exitcode 1 ./obj/layer_ops_test
+srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 --time=00:05:00 \
+  /usr/local/cuda/bin/compute-sanitizer --tool racecheck \
+  --error-exitcode 1 ./obj/layer_ops_test
+NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 64 -v -o obj/gpu-validation-64.bin
+```
+
+레이어 테스트는 CPU Attention과 비교해 GQA, causal mask, 2047-token window 경계, 최대 context 길이를 검사한다. MoE의 rounding/tie 경계와 expert별 token packing·결과 합산도 CPU 기준과 비교한다.
+
+검증 결과: GPU 1장·MPI rank 1개·seed 42에서 64개 요청의 생성 토큰과 decode logits validation 통과(`0/64` 불일치). 최대 절대 logits 오차는 `1.75476e-4`, 평균 절대 오차는 `1.60384e-5`였다. GPU ops와 레이어 커널은 CUDA memcheck의 오류·누수 및 racecheck의 경쟁 상태가 모두 0건이었다. 이 결과는 단일 GPU 기준 경로에 대한 검증이며 최종 1024-request 성능 측정은 후속 최적화 단계에서 진행한다.
 
 ## DeviceTensor
 
@@ -64,9 +93,9 @@ srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:2 --time=00:03:00 \
 
 `Tensor`와 `DeviceTensor`에 같은 `tensor_ops` 함수 이름을 사용한다. 인자 타입에 따라 CPU/GPU 구현이 선택된다. GPU 함수는 출력 텐서를 미리 할당해서 전달하며, 비어 있지 않은 모든 인자가 같은 GPU에 있어야 한다. 중간 CPU 복사 없이 기본 CUDA stream에 작업을 등록한다.
 
-- `matmul_transposed`: FP32 공유 메모리 16×16 타일 행렬곱. `M=1`은 출력 하나를 warp 하나가 계산하는 GEMV 경로를 사용한다. 출력과 입력은 서로 달라야 한다.
+- `matmul_transposed`: FP32 공유 메모리 16×16 타일 행렬곱. 출력과 입력은 서로 달라야 한다.
 - `add_inplace`, `add_bias_inplace`, `mul`, `silu`: 원소별 커널. `mul(a,b,a)`와 `silu(x,x)`를 지원한다. SiLU의 exp는 CPU 기준 구현과 같이 double로 계산한 뒤 float로 변환한다.
-- `layer_norm`: 행별 block reduction으로 평균·분산을 구하고 affine 변환을 적용한다. `layer_norm(x,w,b,eps,x)`를 지원한다.
+- `layer_norm`: GPU에서 행별 평균·분산을 CPU와 같은 순서로 구하고 affine 변환을 병렬 적용한다. `layer_norm(x,w,b,eps,x)`를 지원한다.
 - `apply_rope`: Q/K의 head 절반씩을 짝지어 회전한다. 선택 인자 `position_offset`은 기본 0이며, 이후 KV cache decode에서 절대 위치를 전달하는 데 사용할 수 있다. Q/K는 별도 텐서여야 한다.
 
 FP32 reduction 순서와 FMA에 따른 CPU/GPU 수치 차이가 있을 수 있다. 기본 연산 검증은 전체 모델의 토큰·logits validation을 대체하지 않는다.
@@ -83,7 +112,7 @@ OMP_NUM_THREADS=4 srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 \
   --tool racecheck --error-exitcode 1 ./obj/device_ops_test --small-matmul
 ```
 
-기본 테스트는 실제 모델 차원의 GEMV/GEMM, 타일 경계, 제자리 연산, 빈 텐서와 잘못된 입력, RoPE 시작 위치, MLP→residual→LayerNorm 연속 실행, 다른 GPU의 잘못된 인자와 GPU 선택 복원을 검사한다. Racecheck에서는 큰 행렬곱을 제외하고 같은 커널의 타일 경계와 공유 메모리 동기화를 검사한다.
+기본 테스트는 실제 모델 차원의 행렬곱, 타일 경계, 제자리 연산, 빈 텐서와 잘못된 입력, RoPE 시작 위치, MLP→residual→LayerNorm 연속 실행, 다른 GPU의 잘못된 인자와 GPU 선택 복원을 검사한다. Racecheck에서는 큰 행렬곱을 제외하고 같은 커널의 타일 경계와 공유 메모리 동기화를 검사한다.
 
 ## 과제 제약
 

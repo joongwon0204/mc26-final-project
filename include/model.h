@@ -19,9 +19,10 @@ private:
                       Tensor& logits,
                       std::vector<std::vector<int>>& generated_ids) const;
 
+    int device_;
     ModelLoader loader_;
-    Tensor embeddings_;
-    Tensor final_norm_weight_, final_norm_bias_;
+    DeviceTensor embeddings_;
+    DeviceTensor final_norm_weight_, final_norm_bias_;
     Linear lm_head_;
     std::vector<PhiDecoderLayer> layers_;
 };

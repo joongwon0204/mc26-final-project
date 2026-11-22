@@ -85,7 +85,7 @@ void test_matmul(bool small_only) {
         DeviceTensor dc({m, n});
         dc.fill(123.0f); // Matmul must overwrite the entire output.
         tensor_ops::matmul_transposed(da, db, dc);
-        compare("matmul", dc, expected, 5.0e-5, 5.0e-5);
+        compare("matmul", dc, expected, 0, 0);
 
         // Independently check selected dots against double accumulation.
         const Tensor result = dc.to_host();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda_runtime.h>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -50,6 +51,21 @@ void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
                 std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
                 float theta);
 }
+
+void check_cuda_error(cudaError_t status, const char* operation);
+
+// Temporary integer data (token IDs and expert assignments) on the current GPU.
+class DeviceIntBuffer {
+public:
+    explicit DeviceIntBuffer(std::size_t count);
+    ~DeviceIntBuffer() noexcept;
+    DeviceIntBuffer(const DeviceIntBuffer&) = delete;
+    DeviceIntBuffer& operator=(const DeviceIntBuffer&) = delete;
+    int* data() { return data_; }
+    const int* data() const { return data_; }
+private:
+    int* data_ = nullptr;
+};
 
 // Owns contiguous FP32 memory on the CUDA device selected at construction.
 // data() is a device pointer: access elements in kernels or copy them to Tensor.
