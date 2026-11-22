@@ -122,8 +122,9 @@ void mul(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c);
 void silu(const DeviceTensor& x, DeviceTensor& y);
 void layer_norm(const DeviceTensor& x, const DeviceTensor& weight, const DeviceTensor& bias,
                 float eps, DeviceTensor& y);
-// q/k: [seq_len, heads * head_dim]. position_offset supports incremental decoding.
+// q/k: [seq_len, heads * head_dim]. Positions restart every sequence_length rows.
 void apply_rope(DeviceTensor& q, DeviceTensor& k, std::size_t seq_len,
                 std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
-                float theta, std::size_t position_offset = 0);
+                float theta, std::size_t position_offset = 0,
+                std::size_t sequence_length = 0);
 }

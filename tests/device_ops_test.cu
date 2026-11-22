@@ -210,6 +210,22 @@ void test_rope() {
     tensor_ops::apply_rope(dq, dk, rows, qh, kh, d, 10000.0f, offset);
     compare("rope-offset-q", dq, slice_rows(q, offset, rows), 3.0e-6, 3.0e-6);
     compare("rope-offset-k", dk, slice_rows(k, offset, rows), 3.0e-6, 3.0e-6);
+
+    // Positions restart at zero for every sequence in a padded batch.
+    constexpr std::size_t batch = 3, length = 6;
+    Tensor packed_q = values({batch * length, qh * d}, 109);
+    Tensor packed_k = values({batch * length, kh * d}, 113);
+    auto dpq = upload(packed_q), dpk = upload(packed_k);
+    for (std::size_t b = 0; b < batch; ++b) {
+        Tensor sq = slice_rows(packed_q, b * length, length);
+        Tensor sk = slice_rows(packed_k, b * length, length);
+        tensor_ops::apply_rope(sq, sk, length, qh, kh, d, 10000.0f);
+        std::copy_n(sq.data(), sq.size(), packed_q.data() + b * sq.size());
+        std::copy_n(sk.data(), sk.size(), packed_k.data() + b * sk.size());
+    }
+    tensor_ops::apply_rope(dpq, dpk, batch * length, qh, kh, d, 10000.0f, 0, length);
+    compare("rope-batch-q", dpq, packed_q, 3.0e-6, 3.0e-6);
+    compare("rope-batch-k", dpk, packed_k, 3.0e-6, 3.0e-6);
 }
 
 void test_composed_mlp() {

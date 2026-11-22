@@ -83,6 +83,24 @@ void test_attention() {
         layer_ops::grouped_query_attention(dq, dk, dv, out, qh, kh, dim, window);
         compare(out.to_host(), expected);
     }
+
+    // Each padded sequence must match an independent attention invocation.
+    constexpr std::size_t batch = 3, length = 9, qh = 4, kh = 2, dim = 6;
+    const Tensor q = values({batch * length, qh * dim}, 19);
+    const Tensor k = values({batch * length, kh * dim}, 31), v = values(k.shape(), 43);
+    Tensor expected(q.shape());
+    for (std::size_t b = 0; b < batch; ++b) {
+        Tensor sq({length, qh * dim}), sk({length, kh * dim}), sv(sk.shape());
+        std::copy_n(q.data() + b * sq.size(), sq.size(), sq.data());
+        std::copy_n(k.data() + b * sk.size(), sk.size(), sk.data());
+        std::copy_n(v.data() + b * sv.size(), sv.size(), sv.data());
+        const Tensor output = reference_attention(sq, sk, sv, qh, kh, dim, 3);
+        std::copy_n(output.data(), output.size(), expected.data() + b * output.size());
+    }
+    auto dq = upload(q), dk = upload(k), dv = upload(v);
+    DeviceTensor out(q.shape());
+    layer_ops::grouped_query_attention(dq, dk, dv, out, qh, kh, dim, 3, length);
+    compare(out.to_host(), expected);
 }
 
 std::array<int, 2> reference_route(const float* logits) {
