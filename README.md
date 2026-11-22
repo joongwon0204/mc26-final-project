@@ -4,10 +4,10 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 
 ## 현재 상태
 
-- MPI rank 0이 대기 중인 요청을 최대 8개씩 받아 단일 GPU에서 FP32 배치 추론을 수행한다.
+- 2노드 × GPU 4장에 모델을 복제하는 8DP를 구현했다. MPI rank 0의 중앙 큐에서 GPU마다 최대 8개씩 요청을 가져와 독립적으로 추론한다.
 - `DeviceTensor`는 CUDA 메모리 소유권, CPU↔GPU/동일 GPU 내 복사, reshape, fill/zero를 지원한다.
 - GPU Embedding·Attention·MoE를 연결하고 보정 Tensor Core 행렬곱·grouped MoE·연산 결합·CUDA 메모리 풀을 적용했다. 가중치·KV cache는 FP32로 유지한다.
-- 기본 배칭·FP32 KV cache·요청 간 prefix cache를 구현했다. MPI 요청 분배와 부하·priority 기반 배치 정책은 아직 구현하지 않았다.
+- 기본 배칭·FP32 KV cache·요청 간 prefix cache와 MPI 요청 분배를 구현했다. 부하·priority 기반 배치 정책은 아직 구현하지 않았다.
 - FP32 가중치 약 14GiB, 입력 길이 6~32토큰, 최대 생성 길이 8토큰.
 
 ## 구현 목표
@@ -19,10 +19,10 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 - [x] 레이어별 KV cache 및 1토큰 incremental decode 구현
 - [x] 단일 GPU 행렬곱·MoE·메모리 관리·Attention 최적화
 - [x] 요청 간 prefix cache 구현
-- [ ] 2노드 × 4 GPU에 모델을 복제하는 8-way data parallel inference 구현
-- [ ] 중앙 대기열과 GPU별 배치 실행 및 결과 회수 구현
+- [x] 2노드 × 4 GPU에 모델을 복제하는 8-way data parallel inference 구현
+- [x] 중앙 대기열과 GPU별 배치 실행 및 결과 회수 구현
 - [ ] 요청량·버스트·priority에 따른 배치 크기와 출발 조건 조정
-- [ ] 여러 seed에서 정확도와 priority 가중 E2E latency 비교
+- [x] seed 42·43에서 정확도와 priority 가중 E2E latency 비교
 - [ ] 성능 변화와 효과가 없었던 최적화 실험을 보고서에 정리
 
 스케줄러는 요청량과 짧은/긴 EMA 등으로 부하를 파악하고, 목표 배치 크기·최대 대기시간·priority·입력 종료 여부에 따라 준비된 배치를 GPU에 배정한다. 구체적인 정책과 임계값은 측정 후 결정한다.
@@ -35,7 +35,7 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 
 공유 클러스터 공지에 따라 대기 중인 잡을 포함해 본 프로젝트의 Slurm 잡은 한 번에 1개만 제출한다. 제출 전 `squeue --user=mc25`로 확인하고, 기존 배정이 있으면 재사용하거나 해당 잡이 끝난 뒤 다음 잡을 제출한다. 독립 테스트도 여러 Slurm 잡으로 동시에 제출하지 않고 한 배정 안에서 순차 실행한다.
 
-2026년 11월 25일부터 mc 파티션 제한이 2분으로 돌아가므로 지금부터 모든 실행 예시와 `run.sh`도 `--time=00:02:00`을 사용한다. 2분을 넘는 검증은 나누어 순차 제출하고, 필요한 GPU·CPU·메모리만 요청한다. 이미 통과한 동일 코드의 검증은 새 변경이나 미해결 문제가 있을 때만 반복한다.
+실행 시간 제한은 서버 설정을 따른다. `run.sh`와 테스트 명령에서 `--time`을 지정하지 않는다. 필요한 GPU·CPU·메모리만 요청하고, 이미 통과한 동일 코드의 검증은 새 변경이나 미해결 문제가 있을 때만 반복한다.
 
 ```bash
 make
@@ -47,13 +47,50 @@ NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 1 -v
 ./run.sh -v -n 1024
 ```
 
-`run.sh`의 현재 기본값은 1노드·GPU 1장·MPI rank 1개다. 8DP 구현 후 최종 실행 설정을 갱신한다.
+`run.sh`의 기본값은 2노드·노드당 GPU 4장·노드당 MPI rank 4개다. GPU당 rank 하나를 사용하며 `RANKS_PER_NODE`의 기본값은 `GPUS_PER_NODE`를 따른다. `NODES=1 GPUS_PER_NODE=4 ./run.sh ...`는 4DP, `NODES=1 GPUS_PER_NODE=1 ./run.sh ...`는 단일 GPU로 실행한다.
 
 모델·입력·정답 데이터는 `/mc/project-data/`에서 읽으며 Git에 포함하지 않는다. 빌드 결과와 Python 가상환경, 프로파일링 바이너리도 제외한다.
 
+## 8DP 실행 경로
+
+각 MPI rank가 모델 전체와 독립적인 KV·첫 토큰 cache를 자기 GPU에 보관한다. Rank 0도 GPU 하나에서 추론하므로 8개 rank 모두 계산에 참여한다. 레이어·expert·가중치를 GPU 사이에서 나누거나 중간 결과를 합산하지 않는다.
+
+온라인 큐는 rank 0만 접근한다. Rank 0의 주 스레드는 자기 GPU를 담당하고, 다른 rank마다 담당 CPU 스레드를 하나씩 만든다. 각 담당자는 큐에서 요청을 최대 8개 받아 해당 GPU에서 처리하고, 결과를 제출한 뒤 다음 배치를 가져온다. GPU당 실행 중인 배치는 하나다. 큐가 비어 있으면 요청 도착까지 기다리고, 8개를 채우기 위한 별도 대기는 없다. FIFO이며 GPU 배정 순서는 담당 스레드가 깨어나는 순서다. EMA·priority·배치 출발 조건은 다음 단계에서 조정한다.
+
+원격 rank에는 입력 길이와 토큰 ID만 MPI로 보낸다. 원격 GPU가 기존 `decode_batch()`를 실행한 뒤 생성 토큰과 FP32 logits 전체를 CPU 버퍼로 반환한다. Rank 0이 원래 요청 ID와 연결하고, MPI 수신이 끝난 뒤 `online_submit_output()`에 넘겨 완료 시각을 기록한다. 같은 노드는 shared memory, 노드 사이는 기존 UCX InfiniBand 설정을 사용한다.
+
+입력 종료 후 담당자는 처리하던 결과를 제출하고 해당 rank에 종료 메시지를 보낸다. 모든 담당 스레드를 join한 뒤 반환하므로 요청이 GPU 수보다 적거나 warm-up처럼 `generate_decode()`를 반복 호출하는 경우에도 이전 실행의 메시지를 남기지 않는다. `main.cpp`가 제공하는 `MPI_THREAD_MULTIPLE`을 사용한다. 실행 코드는 기존 `src/model.cu`와 `run.sh`에만 추가했다.
+
+`tests/data_parallel_test.cu`는 hostname·PCI bus ID로 GPU 중복 배정을 검사한다. 요청 1개와 97개를 같은 모델로 연속 실행해 빈 worker 종료, 나머지 배치, 요청 중복·누락, GPU별 작업 참여, 생성 토큰과 logits를 단일 GPU 결과와 비교한다.
+
+실제 b5·b6의 RTX 3090 8장에서 검사했다. 노드마다 서로 다른 PCI bus의 GPU 4장을 사용했고, 1GPU·8GPU 모두 요청 1개와 97개 검사를 통과했다. 8GPU의 97개 요청 처리 개수는 rank 순서대로 `20, 6, 11, 12, 11, 16, 8, 13`으로 모두 계산에 참여했다. 생성 토큰은 단일 GPU와 같았고, logits는 원소별 `1e-4 * (1 + |reference|)` 이내였다(최대 절대 차이 `0.000793457`).
+
+전체 검증은 seed 42·43 두 개만 실행했다. 모델을 매번 새로 로딩하고 warm-up 없이 1024개 요청·GPU별 최대 배치 8로 측정했다. 불일치 허용치 5개 이내로 둘 다 통과했다. 단일 GPU 기준은 첫 토큰 cache를 적용한 커밋 `12f72d3`의 아래 기록이며, 각 seed에서 1회씩 비교했다. 전체 처리 시간은 모델 로딩·검증·저장을 제외하며, priority 가중 E2E와 패널티 적용 E2E에는 큐 대기가 포함된다.
+
+| Seed | 8DP 불일치/1024 | 1GPU 처리(초) | 8DP 처리(초) | 1GPU 가중 E2E(초) | 8DP 가중 E2E(초) | 8DP 패널티 E2E(초) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 42 | 3 | 45.824591 | 6.373165 | 22.601999 | 2.644273 | 2.723601 |
+| 43 | 2 | 45.637454 | 6.140686 | 22.403048 | 2.470268 | 2.519674 |
+
+전체 처리 시간은 약 7.19~7.43배 줄었고, 처리량은 160.67~166.76 requests/sec였다. 1GPU 검사·8GPU 검사·두 seed 검증은 한 Slurm 배정 안에서 순차 실행했다. 시간 옵션을 지정하지 않았고 당시 서버 기본값 10분이 적용됐다. 배정은 검사 종료 후 반환했다.
+
+```bash
+make
+mpicxx -std=c++17 -O3 -Wall -Wextra -fopenmp -pthread \
+  -Iinclude -I/usr/local/cuda/include -x c++ tests/data_parallel_test.cu -x none \
+  obj/model.o obj/layer.o obj/tensor.o obj/model_loader.o obj/online_env.o \
+  -L/usr/local/cuda/lib64 -Wl,-rpath,/usr/local/cuda/lib64 -lcudart -o obj/data_parallel_test
+OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=n \
+  salloc --partition=mc --nodes=2 --ntasks-per-node=4 --exclusive --gres=gpu:4 \
+  mpirun --bind-to none --np 8 --map-by ppr:4:node \
+  --mca pml ucx --mca osc ucx --mca btl self \
+  -x OMP_NUM_THREADS -x UCX_TLS -x UCX_NET_DEVICES -x UCX_MEMTYPE_CACHE \
+  ./obj/data_parallel_test
+```
+
 ## 단일 GPU 추론 경로
 
-`ModelLoader::load_device()`는 가중치를 CPU 임시 버퍼로 읽은 뒤 GPU로 한 번 복사한다. 전체 가중치는 모델 수명 동안 GPU에 상주한다. 모델 초기화 시 MPI local rank와 보이는 GPU 수로 device를 선택하지만, 요청 분배는 아직 rank 0만 담당한다. 현재 실행 기준은 GPU 1장·MPI rank 1개다.
+`ModelLoader::load_device()`는 가중치를 CPU 임시 버퍼로 읽은 뒤 GPU로 한 번 복사한다. 전체 가중치는 모델 수명 동안 GPU에 상주한다. 모델 초기화 시 MPI local rank와 보이는 GPU 수로 device를 선택한다. 아래는 각 rank의 단일 GPU 내부 추론 경로다.
 
 토큰 ID를 GPU로 전달하고 Embedding → DecoderLayer 32개 → 최종 LayerNorm → LM Head를 GPU에서 계산한다. 레이어 입출력은 2차원 `DeviceTensor`이며 hidden state와 Q/K/V, expert 입력·출력은 GPU에 유지한다. 최종 logits는 CPU로 복사해 기존 greedy argmax·EOS 처리와 채점 출력 형식을 사용한다.
 
@@ -61,7 +98,7 @@ Q/K/V projection은 가중치와 bias를 합쳐 한 번의 행렬곱으로 계�
 
 MoE는 router 점수만 CPU 기준 FP32 누적 순서로 계산하고 기존 반올림·tie 규칙으로 expert 2개를 선택한다. Expert별 개수·prefix offset·토큰 배치를 모두 GPU에서 계산하므로 제어 정보를 CPU로 가져오지 않는다. 16개 expert의 가중치를 묶어 W1·W3·W2를 각각 grouped 행렬곱으로 실행하고 SiLU와 곱셈도 결합했다. 최종 0.5/0.5 합산은 expert 번호 순서를 유지한다.
 
-배치는 `online_dequeue_requests(..., 8)`로 큐에 도착한 요청을 최대 8개 가져온다. 큐가 비어 있으면 첫 요청까지 기다리며, 8개를 채우기 위한 추가 대기시간은 없다. 현재 순서는 FIFO이며 EMA·priority 정책은 적용하지 않는다.
+배치는 rank 0의 GPU별 담당 스레드가 `online_dequeue_requests(..., 8)`로 큐에 도착한 요청을 최대 8개 가져온다. 큐가 비어 있으면 첫 요청까지 기다리며, 8개를 채우기 위한 추가 대기시간은 없다. 현재 순서는 FIFO이며 EMA·priority 정책은 적용하지 않는다.
 
 길이가 다른 입력은 prefill에서 오른쪽에 token 0을 채워 `[batch * 최대 입력 길이, hidden]`으로 함께 계산한다. Attention은 요청 내부만 참조하고 RoPE 위치도 요청마다 0에서 시작한다. Causal attention이므로 뒤쪽 패딩은 유효 토큰에 영향을 주지 않는다. LM Head에는 각 요청의 마지막 유효 토큰만 전달한다.
 
@@ -75,10 +112,10 @@ Prefill에서 32개 레이어의 K/V를 GPU에 저장하고 첫 출력 토큰을
 make
 /usr/local/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xcompiler=-fopenmp \
   -Iinclude tests/layer_ops_test.cu obj/tensor.o obj/layer.o obj/model_loader.o -o obj/layer_ops_test
-srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 --time=00:02:00 \
+srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 \
   /usr/local/cuda/bin/compute-sanitizer --tool memcheck --leak-check full \
   --error-exitcode 1 ./obj/layer_ops_test
-srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 --time=00:02:00 \
+srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 \
   /usr/local/cuda/bin/compute-sanitizer --tool racecheck \
   --error-exitcode 1 ./obj/layer_ops_test
 NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 64 -v -o obj/gpu-validation-64.bin
@@ -119,7 +156,7 @@ mpicxx -std=c++17 -O3 -Wall -Wextra -fopenmp -pthread \
   -L/usr/local/cuda/lib64 -Wl,-rpath,/usr/local/cuda/lib64 -lcudart -o obj/batch_latency_test
 OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=n \
   srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=2 --gres=gpu:1 \
-  --mem=4G --time=00:02:00 mpirun --bind-to none --np 1 \
+  --mem=4G mpirun --bind-to none --np 1 \
   --mca pml ucx --mca osc ucx --mca btl self \
   ./obj/batch_latency_test obj/batch_latency_optimized.csv
 ```
@@ -161,9 +198,9 @@ Nsight의 배치 1 추론 구간에서 커널 호출은 `10,587회 → 4,384회`
 
 이후 요청은 첫 토큰 ID가 저장된 ID와 같으면 K/V를 요청 캐시의 첫 위치에 복사하고 두 번째 토큰부터 prefill한다. 첫 토큰이 다른 요청은 전체 prefill하며 기존 항목을 교체하지 않는다. 캐시 생성을 위한 추가 모델 실행은 없다. 한 토큰짜리 입력은 logits를 얻으려고 해당 query를 그대로 계산한다. 혼합 hit/miss의 padding이 context 한도를 넘으면 해당 배치는 전체 prefill로 처리한다.
 
-`prefix_cache_stats()`는 누적 항목 수(0 또는 1), 조회 요청 수, hit 수와 재사용 토큰 수를 제공한다. 한 번 hit할 때 토큰 하나를 재사용하므로 두 카운터는 같다. `tests/prefix_cache_test.cu`는 cold/warm logits, 두 번째 토큰부터 다른 요청 사이의 재사용, 첫 토큰 불일치 시 캐시 유지, 짧은 입력과 40개 혼합 배치를 검사한다. `--smoke`는 2분 제한 안에서 memcheck·initcheck를 수행할 4토큰·1회 출력 사례만 실행한다.
+`prefix_cache_stats()`는 누적 항목 수(0 또는 1), 조회 요청 수, hit 수와 재사용 토큰 수를 제공한다. 한 번 hit할 때 토큰 하나를 재사용하므로 두 카운터는 같다. `tests/prefix_cache_test.cu`는 cold/warm logits, 두 번째 토큰부터 다른 요청 사이의 재사용, 첫 토큰 불일치 시 캐시 유지, 짧은 입력과 40개 혼합 배치를 검사한다. `--smoke`는 memcheck·initcheck용으로 짧은 4토큰·1회 출력 사례만 실행한다.
 
-기능 검사는 `entries=1, requests=46, hits=40, reused_tokens=40`으로 통과했다. Smoke의 CUDA memcheck 오류·누수와 initcheck 미초기화 읽기는 모두 0건이었다. GPU 잡은 하나씩 제출했고, 각 잡 안의 검사도 순차 실행했으며 모든 잡에 2분 제한을 적용했다.
+기능 검사는 `entries=1, requests=46, hits=40, reused_tokens=40`으로 통과했다. Smoke의 CUDA memcheck 오류·누수와 initcheck 미초기화 읽기는 모두 0건이었다. 당시 GPU 잡은 하나씩 제출했고, 각 잡 안의 검사도 순차 실행했으며 2분 제한을 적용했다. 이후 실행 시간은 위 운영 원칙대로 서버 설정을 따른다.
 
 전체 모델 검증은 요청대로 seed **42·43 두 개만** 실행했다. 각 실행에서 모델을 새로 로딩하고 warm-up 없이 1024개 요청을 처리했으며, 최대 dequeue 배치는 8이다. 둘 다 불일치 허용치 5개 이내로 통과했다. 아래 온라인 E2E에는 큐 대기가 포함된다.
 
@@ -208,7 +245,7 @@ mpicxx -std=c++17 -O3 -Wall -Wextra -fopenmp -pthread \
 make
 /usr/local/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xcompiler=-fopenmp \
   -Iinclude tests/device_tensor_test.cu obj/tensor.o -o obj/device_tensor_test
-srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:2 --time=00:02:00 \
+srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:2 \
   ./obj/device_tensor_test
 ```
 
@@ -232,10 +269,10 @@ make
 /usr/local/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xcompiler=-fopenmp \
   -Iinclude tests/device_ops_test.cu obj/tensor.o -o obj/device_ops_test
 OMP_NUM_THREADS=4 srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 \
-  --gres=gpu:2 --time=00:02:00 /usr/local/cuda/bin/compute-sanitizer \
+  --gres=gpu:2 /usr/local/cuda/bin/compute-sanitizer \
   --tool memcheck --leak-check full --error-exitcode 1 ./obj/device_ops_test
 OMP_NUM_THREADS=4 srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 \
-  --gres=gpu:2 --time=00:02:00 /usr/local/cuda/bin/compute-sanitizer \
+  --gres=gpu:2 /usr/local/cuda/bin/compute-sanitizer \
   --tool racecheck --error-exitcode 1 ./obj/device_ops_test --small-matmul
 ```
 

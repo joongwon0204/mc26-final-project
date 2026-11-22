@@ -3,10 +3,47 @@
 #include "online_env.h"
 #include <mpi.h>
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace {
+
+constexpr int input_tag = 100, tokens_tag = 101, logits_tag = 102;
+
+// Host-buffer messages: row count, then each row's length and token IDs.
+void send_rows(const std::vector<std::vector<int>>& rows, int destination, int tag) {
+    std::vector<int> packed{static_cast<int>(rows.size())};
+    for (const auto& row : rows) {
+        packed.push_back(static_cast<int>(row.size()));
+        packed.insert(packed.end(), row.begin(), row.end());
+    }
+    MPI_Send(packed.data(), static_cast<int>(packed.size()), MPI_INT, destination, tag, MPI_COMM_WORLD);
+}
+
+std::vector<std::vector<int>> receive_rows(int source, int tag) {
+    MPI_Status status;
+    MPI_Probe(source, tag, MPI_COMM_WORLD, &status);
+    int count = 0;
+    MPI_Get_count(&status, MPI_INT, &count);
+    if (count <= 0) throw std::runtime_error("empty DP message");
+    std::vector<int> packed(count);
+    MPI_Recv(packed.data(), count, MPI_INT, source, tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    if (packed[0] < 0 || packed[0] > 8) throw std::runtime_error("invalid DP batch size");
+    std::vector<std::vector<int>> rows(packed[0]);
+    std::size_t offset = 1;
+    for (auto& row : rows) {
+        if (offset >= packed.size() || packed[offset] < 0 ||
+            static_cast<std::size_t>(packed[offset]) > packed.size() - offset - 1)
+            throw std::runtime_error("invalid DP token row");
+        const auto length = static_cast<std::size_t>(packed[offset++]);
+        row.assign(packed.begin() + offset, packed.begin() + offset + length);
+        offset += length;
+    }
+    if (offset != packed.size()) throw std::runtime_error("invalid DP message length");
+    return rows;
+}
 
 // Broadcast one immutable first-token K/V to the matching requests in this batch.
 __global__ void restore_prefix_kernel(const float* source_key, const float* source_value,
@@ -133,27 +170,57 @@ void PhiTinyMoEModel::forward(const std::vector<std::vector<int>>& input_ids,
 }
 
 void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
-    int mpi_rank = 0;
+    int mpi_rank = 0, ranks = 1;
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
-    // Only rank 0 owns the online queue. Add MPI worker/distribution code here.
-    if (mpi_rank != 0) return;
+    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
 
     if (max_new_tokens == 0) {
         throw std::invalid_argument("max_new_tokens must be positive");
     }
 
-    std::vector<std::vector<int>> input_ids;
-    std::vector<std::size_t> request_ids;
-    std::vector<int> priorities;
-
-    while (online_dequeue_requests(input_ids, request_ids, priorities, 8)) {
-
-        Tensor logits;
-        std::vector<std::vector<int>> generated_ids;
-        decode_batch(input_ids, max_new_tokens, logits, generated_ids);
-
-        online_submit_output(request_ids, std::move(logits), std::move(generated_ids));
+    if (mpi_rank != 0) {
+        for (;;) {
+            auto inputs = receive_rows(0, input_tag);
+            if (inputs.empty()) return; // End of this inference run, including warm-up.
+            Tensor logits;
+            std::vector<std::vector<int>> generated;
+            decode_batch(inputs, max_new_tokens, logits, generated);
+            send_rows(generated, 0, tokens_tag);
+            MPI_Send(logits.data(), static_cast<int>(logits.size()), MPI_FLOAT,
+                     0, logits_tag, MPI_COMM_WORLD);
+        }
     }
+
+    // One outstanding batch per GPU. Only these rank-0 threads use the online API.
+    auto serve = [&](int worker) {
+        try {
+            std::vector<std::vector<int>> inputs, generated;
+            std::vector<std::size_t> ids;
+            std::vector<int> priorities;
+            while (online_dequeue_requests(inputs, ids, priorities, 8)) {
+                Tensor logits;
+                if (worker == 0) {
+                    decode_batch(inputs, max_new_tokens, logits, generated);
+                } else {
+                    send_rows(inputs, worker, input_tag);
+                    generated = receive_rows(worker, tokens_tag);
+                    logits = Tensor({inputs.size(), max_new_tokens, mc26::VOCAB_SIZE});
+                    MPI_Recv(logits.data(), static_cast<int>(logits.size()), MPI_FLOAT,
+                             worker, logits_tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                }
+                online_submit_output(ids, std::move(logits), std::move(generated));
+            }
+            if (worker != 0) send_rows({}, worker, input_tag);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "DP worker %d: %s\n", worker, error.what());
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+    };
+    std::vector<std::thread> workers;
+    workers.reserve(ranks - 1);
+    for (int worker = 1; worker < ranks; ++worker) workers.emplace_back(serve, worker);
+    serve(0);
+    for (auto& worker : workers) worker.join();
 }
 
 void PhiTinyMoEModel::decode_batch(
