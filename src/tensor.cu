@@ -1,8 +1,10 @@
 #include "tensor.h"
 #include "config.h"
 #include <cuda_runtime.h>
+#include <mma.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -93,6 +95,18 @@ private:
     bool restore_ = false;
 };
 
+void configure_memory_pool(int device) {
+    static thread_local std::vector<bool> configured;
+    if (configured.size() <= static_cast<std::size_t>(device)) configured.resize(device + 1, false);
+    if (configured[device]) return;
+    cudaMemPool_t pool;
+    check_cuda_error(cudaDeviceGetDefaultMemPool(&pool, device), "get CUDA memory pool");
+    std::uint64_t threshold = std::numeric_limits<std::uint64_t>::max();
+    check_cuda_error(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold),
+                     "retain reusable GPU memory");
+    configured[device] = true;
+}
+
 __global__ void fill_device_tensor(float* data, std::size_t count, float value) {
     const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
@@ -105,22 +119,23 @@ DeviceIntBuffer::DeviceIntBuffer(std::size_t count) {
     if (count > std::numeric_limits<std::size_t>::max() / sizeof(int))
         throw std::overflow_error("GPU integer buffer size overflow");
     if (count != 0)
-        check_cuda_error(cudaMalloc(reinterpret_cast<void**>(&data_), count * sizeof(int)),
+        check_cuda_error(cudaMallocAsync(reinterpret_cast<void**>(&data_), count * sizeof(int), 0),
                          "allocate GPU integer buffer");
 }
 
 DeviceIntBuffer::~DeviceIntBuffer() noexcept {
-    if (data_) (void)cudaFree(data_);
+    if (data_) (void)cudaFreeAsync(data_, 0);
 }
 
-DeviceTensor::DeviceTensor(std::vector<std::size_t> shape)
+DeviceTensor::DeviceTensor(std::vector<std::size_t> shape, bool zero_initialize)
     : shape_(std::move(shape)), numel_(device_numel(shape_)) {
     if (numel_ == 0) return;
     check_cuda_error(cudaGetDevice(&device_), "DeviceTensor cudaGetDevice");
-    check_cuda_error(cudaMalloc(reinterpret_cast<void**>(&data_), numel_ * sizeof(float)),
+    configure_memory_pool(device_);
+    check_cuda_error(cudaMallocAsync(reinterpret_cast<void**>(&data_), numel_ * sizeof(float), 0),
                       "DeviceTensor cudaMalloc");
     try {
-        zero();
+        if (zero_initialize) zero();
     } catch (...) {
         release();
         throw;
@@ -154,7 +169,7 @@ void DeviceTensor::release() noexcept {
         int previous = -1;
         if (cudaGetDevice(&previous) == cudaSuccess) {
             if (previous == device_ || cudaSetDevice(device_) == cudaSuccess) {
-                (void)cudaFree(data_);
+                (void)cudaFreeAsync(data_, 0);
                 if (previous != device_) (void)cudaSetDevice(previous);
             }
         }
@@ -318,7 +333,6 @@ void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
 namespace {
 
 constexpr unsigned int OPS_THREADS = 256;
-constexpr unsigned int MATMUL_TILE = 16;
 
 unsigned int ops_blocks(std::size_t count) {
     return static_cast<unsigned int>(
@@ -328,7 +342,7 @@ unsigned int ops_blocks(std::size_t count) {
 int ops_device(std::initializer_list<const DeviceTensor*> tensors) {
     int device = -1;
     for (const auto* tensor : tensors) {
-        if (tensor->size() == 0) continue;
+        if (!tensor || tensor->size() == 0) continue;
         if (device >= 0 && tensor->device() != device)
             throw std::invalid_argument("GPU tensor_ops require operands on the same device");
         device = tensor->device();
@@ -336,31 +350,129 @@ int ops_device(std::initializer_list<const DeviceTensor*> tensors) {
     return device;
 }
 
-__global__ void matmul_transposed_kernel(const float* a, const float* b, float* c,
-                                         std::size_t m, std::size_t n, std::size_t k,
-                                         std::size_t column_tiles, std::size_t tiles) {
-    __shared__ float a_tile[MATMUL_TILE][MATMUL_TILE];
-    // Padding avoids bank conflicts when reading B's transposed tile.
-    __shared__ float b_tile[MATMUL_TILE][MATMUL_TILE + 1];
-    const unsigned int tx = threadIdx.x;
-    const unsigned int ty = threadIdx.y;
+__device__ float warp_dot(const float* a, const float* b, std::size_t k) {
+    float sum = 0.0f;
+    for (std::size_t p = threadIdx.x % 32; p < k; p += 32)
+        sum = __fmaf_rn(a[p], b[p], sum);
+    #pragma unroll
+    for (unsigned int offset = 16; offset > 0; offset /= 2)
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+    return sum;
+}
+
+// A warp cooperatively evaluates one dot product with coalesced weight reads.
+__device__ void matmul_small(const float* a, const float* b, float* c,
+                            std::size_t m, std::size_t n, std::size_t k,
+                            const float* bias = nullptr) {
+    const unsigned int lane = threadIdx.x % 32;
+    const auto warp = static_cast<std::size_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    for (std::size_t item = warp; item < m * n; item += gridDim.x * (blockDim.x / 32)) {
+        const std::size_t row = item % m, col = item / m;
+        const float sum = warp_dot(a + row * k, b + col * k, k);
+        if (lane == 0) c[row * n + col] = bias ? __fadd_rn(sum, bias[col]) : sum;
+    }
+}
+
+__global__ void grouped_small_kernel(const float* a, const float* b, float* c,
+                                      std::size_t m, std::size_t n, std::size_t k,
+                                      std::size_t experts, const int* offsets) {
+    const auto warp = static_cast<std::size_t>(blockIdx.x) * 4 + threadIdx.x / 32;
+    for (std::size_t item = warp; item < m * n; item += static_cast<std::size_t>(gridDim.x) * 4) {
+        const auto row = item % m, column = item / m;
+        std::size_t expert = 0;
+        while (expert + 1 < experts && row >= static_cast<std::size_t>(offsets[expert + 1])) ++expert;
+        const float sum = warp_dot(a + row * k, b + (expert * n + column) * k, k);
+        if (threadIdx.x % 32 == 0) c[row * n + column] = sum;
+    }
+}
+
+__global__ void matmul_small_kernel(const float* a, const float* b, float* c,
+                                    std::size_t m, std::size_t n, std::size_t k,
+                                    const float* bias, const int* counts = nullptr,
+                                    const int* offsets = nullptr) {
+    if (counts) {
+        const auto expert = blockIdx.y;
+        m = static_cast<std::size_t>(counts[expert]);
+        if (m == 0) return;
+        a += static_cast<std::size_t>(offsets[expert]) * k;
+        c += static_cast<std::size_t>(offsets[expert]) * n;
+        b += static_cast<std::size_t>(expert) * n * k;
+    }
+    matmul_small(a, b, c, m, n, k, bias);
+}
+
+// Split FP32 into two TF32 components and accumulate all four cross products.
+template <int TILE> __global__ __launch_bounds__((TILE / 16) * (TILE / 16) * 32, 2)
+void matmul_tensor_kernel(const float* a, const float* b, float* c,
+                                     std::size_t m, std::size_t n, std::size_t k,
+                                     const int* counts, const int* offsets,
+                                     const float* bias) {
+    using namespace nvcuda;
+    __shared__ __align__(32) float shared_a[TILE][32], shared_b[TILE][32];
+    __shared__ __align__(32) float output[TILE][TILE];
+    constexpr unsigned int THREADS = (TILE / 16) * (TILE / 16) * 32;
+    if (counts) {
+        const auto expert = blockIdx.y;
+        m = static_cast<std::size_t>(counts[expert]);
+        if (m == 0) return;
+        a += static_cast<std::size_t>(offsets[expert]) * k;
+        c += static_cast<std::size_t>(offsets[expert]) * n;
+        b += static_cast<std::size_t>(expert) * n * k;
+    }
+    if (m <= 16) { matmul_small(a, b, c, m, n, k, bias); return; }
+    const auto columns = (n + TILE - 1) / TILE, tiles = ((m + TILE - 1) / TILE) * columns;
+    const unsigned int tid = threadIdx.x, warp = tid / 32;
     for (std::size_t tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
-        const std::size_t row = (tile / column_tiles) * MATMUL_TILE + ty;
-        const std::size_t column_base = (tile % column_tiles) * MATMUL_TILE;
-        const std::size_t col = column_base + tx;
-        float sum = 0.0f;
-        for (std::size_t p = 0; p < k; p += MATMUL_TILE) {
-            a_tile[ty][tx] = row < m && p + tx < k ? a[row * k + p + tx] : 0.0f;
-            b_tile[ty][tx] = column_base + ty < n && p + tx < k
-                                ? b[(column_base + ty) * k + p + tx] : 0.0f;
+        const auto row_base = (tile / columns) * TILE, col_base = (tile % columns) * TILE;
+        wmma::fragment<wmma::accumulator,16,16,8,float> high, low;
+        wmma::fill_fragment(high, 0.0f); wmma::fill_fragment(low, 0.0f);
+        for (std::size_t p = 0; p < k; p += 32) {
+            for (unsigned int i = tid; i < TILE * 32; i += THREADS) {
+                const std::size_t row = i / 32, inner = p + i % 32;
+                const float av = row_base + row < m && inner < k ? a[(row_base + row) * k + inner] : 0.0f;
+                const float bv = col_base + row < n && inner < k ? b[(col_base + row) * k + inner] : 0.0f;
+                shared_a[row][i % 32] = av;
+                shared_b[row][i % 32] = bv;
+            }
             __syncthreads();
             #pragma unroll
-            for (unsigned int j = 0; j < MATMUL_TILE; ++j) {
-                sum = __fadd_rn(sum, __fmul_rn(a_tile[ty][j], b_tile[tx][j]));
+            for (unsigned int inner = 0; inner < 32; inner += 8) {
+                wmma::fragment<wmma::matrix_a,16,16,8,wmma::precision::tf32,wmma::row_major> a_high, a_low;
+                wmma::fragment<wmma::matrix_b,16,16,8,wmma::precision::tf32,wmma::col_major> b_high, b_low;
+                wmma::load_matrix_sync(a_high, &shared_a[(warp / (TILE / 16)) * 16][inner], 32);
+                wmma::load_matrix_sync(b_high, &shared_b[(warp % (TILE / 16)) * 16][inner], 32);
+                #pragma unroll
+                for (int i = 0; i < a_high.num_elements; ++i) {
+                    const float value = a_high.x[i];
+                    a_high.x[i] = wmma::__float_to_tf32(value);
+                    const float residual = __fsub_rn(value, a_high.x[i]);
+                    a_low.x[i] = wmma::__float_to_tf32(residual);
+                }
+                #pragma unroll
+                for (int i = 0; i < b_high.num_elements; ++i) {
+                    const float value = b_high.x[i];
+                    b_high.x[i] = wmma::__float_to_tf32(value);
+                    const float residual = __fsub_rn(value, b_high.x[i]);
+                    b_low.x[i] = wmma::__float_to_tf32(residual);
+                }
+                wmma::mma_sync(high, a_high, b_high, high);
+                wmma::mma_sync(low, a_high, b_low, low);
+                wmma::mma_sync(low, a_low, b_high, low);
+                wmma::mma_sync(low, a_low, b_low, low);
             }
             __syncthreads();
         }
-        if (row < m && col < n) c[row * n + col] = sum;
+        for (int i = 0; i < high.num_elements; ++i) high.x[i] += low.x[i];
+        wmma::store_matrix_sync(&output[(warp / (TILE / 16)) * 16][(warp % (TILE / 16)) * 16], high, TILE, wmma::mem_row_major);
+        __syncthreads();
+        for (unsigned int i = tid; i < TILE * TILE; i += THREADS) {
+            const auto row = row_base + i / TILE, col = col_base + i % TILE;
+            if (row < m && col < n) {
+                const float value = output[i / TILE][i % TILE];
+                c[row * n + col] = bias ? __fadd_rn(value, bias[col]) : value;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -394,29 +506,55 @@ __global__ void silu_kernel(const float* x, float* y, std::size_t count) {
     }
 }
 
+__global__ void silu_mul_kernel(float* gate, const float* up, std::size_t count) {
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const float exponential = static_cast<float>(exp(static_cast<double>(-gate[i])));
+        gate[i] = __fmul_rn(__fdiv_rn(gate[i], __fadd_rn(1.0f, exponential)), up[i]);
+    }
+}
+
 __global__ void layer_norm_kernel(const float* x, const float* weight,
                                             const float* bias, float* y,
                                             std::size_t rows, std::size_t width, float eps) {
     __shared__ float mean;
     __shared__ float inv_std;
+    __shared__ float partial[OPS_THREADS / 32];
+    extern __shared__ float values[];
     for (std::size_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const auto base = row * width;
+        for (std::size_t j = threadIdx.x; j < width; j += blockDim.x) values[j] = x[base + j];
+        __syncthreads();
+        float sum = 0.0f;
+        for (std::size_t j = threadIdx.x; j < width; j += blockDim.x) sum += values[j];
+        for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffff, sum, offset);
+        if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
+        __syncthreads();
         if (threadIdx.x == 0) {
-            float sum = 0.0f;
-            for (std::size_t j = 0; j < width; ++j) sum = __fadd_rn(sum, x[base + j]);
+            sum = 0.0f;
+            for (unsigned int j = 0; j < OPS_THREADS / 32; ++j) sum += partial[j];
             mean = __fdiv_rn(sum, static_cast<float>(width));
-            float variance = 0.0f;
-            for (std::size_t j = 0; j < width; ++j) {
-                const float diff = __fsub_rn(x[base + j], mean);
-                variance = __fadd_rn(variance, __fmul_rn(diff, diff));
-            }
+        }
+        __syncthreads();
+        float variance = 0.0f;
+        for (std::size_t j = threadIdx.x; j < width; j += blockDim.x) {
+            const float diff = values[j] - mean;
+            variance = __fmaf_rn(diff, diff, variance);
+        }
+        for (int offset = 16; offset > 0; offset /= 2)
+            variance += __shfl_down_sync(0xffffffff, variance, offset);
+        if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = variance;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            variance = 0.0f;
+            for (unsigned int j = 0; j < OPS_THREADS / 32; ++j) variance += partial[j];
             inv_std = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(
                 __fdiv_rn(variance, static_cast<float>(width)), eps)));
         }
         __syncthreads();
         for (std::size_t j = threadIdx.x; j < width; j += blockDim.x)
             y[base + j] = __fadd_rn(__fmul_rn(
-                __fmul_rn(__fsub_rn(x[base + j], mean), inv_std), weight[j]), bias[j]);
+                __fmul_rn(__fsub_rn(values[j], mean), inv_std), weight[j]), bias[j]);
         __syncthreads();
     }
 }
@@ -425,7 +563,8 @@ __global__ void rope_kernel(float* q, float* k, std::size_t q_pairs,
                              std::size_t total_pairs, std::size_t q_heads,
                              std::size_t kv_heads, std::size_t head_dim,
                              float theta, std::size_t position_offset,
-                             std::size_t sequence_length, const int* positions) {
+                             std::size_t sequence_length, const int* positions,
+                             const float* table) {
     const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     const std::size_t half = head_dim / 2;
@@ -440,12 +579,17 @@ __global__ void rope_kernel(float* q, float* k, std::size_t q_pairs,
             (positions ? static_cast<std::size_t>(positions[row / sequence_length]) : 0) +
             row % sequence_length;
         const std::size_t index = head * head_dim + j;
-        const float exponent = __fdiv_rn(-2.0f * static_cast<float>(j), static_cast<float>(head_dim));
-        const float inv = static_cast<float>(pow(static_cast<double>(theta),
-                                                  static_cast<double>(exponent)));
-        const float angle = __fmul_rn(static_cast<float>(position), inv);
-        const float sine = static_cast<float>(sin(static_cast<double>(angle)));
-        const float cosine = static_cast<float>(cos(static_cast<double>(angle)));
+        float sine, cosine;
+        if (table) {
+            cosine = table[position * head_dim + j];
+            sine = table[position * head_dim + half + j];
+        } else {
+            const float exponent = __fdiv_rn(-2.0f * static_cast<float>(j), static_cast<float>(head_dim));
+            const float inv = static_cast<float>(pow(static_cast<double>(theta), static_cast<double>(exponent)));
+            const float angle = __fmul_rn(static_cast<float>(position), inv);
+            sine = static_cast<float>(sin(static_cast<double>(angle)));
+            cosine = static_cast<float>(cos(static_cast<double>(angle)));
+        }
         const float x0 = values[index];
         const float x1 = values[index + half];
         values[index] = __fsub_rn(__fmul_rn(x0, cosine), __fmul_rn(x1, sine));
@@ -453,30 +597,93 @@ __global__ void rope_kernel(float* q, float* k, std::size_t q_pairs,
     }
 }
 
+__global__ void rope_table_kernel(float* table, std::size_t count, std::size_t dim, float theta) {
+    const std::size_t half = dim / 2;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count * half; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const auto position = i / half, j = i % half;
+        const float exponent = __fdiv_rn(-2.0f * static_cast<float>(j), static_cast<float>(dim));
+        const float inv = static_cast<float>(pow(static_cast<double>(theta), static_cast<double>(exponent)));
+        const float angle = __fmul_rn(static_cast<float>(position), inv);
+        table[position * dim + j] = static_cast<float>(cos(static_cast<double>(angle)));
+        table[position * dim + half + j] = static_cast<float>(sin(static_cast<double>(angle)));
+    }
+}
+
 } // namespace
 
 namespace tensor_ops {
 
-void matmul_transposed(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c) {
+void matmul_transposed(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c,
+                       const DeviceTensor* bias) {
     if (a.ndim() != 2 || b.ndim() != 2 || c.ndim() != 2 ||
         a.size(1) != b.size(1) || c.size(0) != a.size(0) || c.size(1) != b.size(0))
         throw std::invalid_argument("GPU matmul_transposed shape mismatch");
-    const int device = ops_device({&a, &b, &c});
+    if (bias && (bias->ndim() != 1 || bias->size() != b.size(0)))
+        throw std::invalid_argument("GPU matmul bias shape mismatch");
+    const int device = ops_device({&a, &b, &c, bias});
     if (c.size() == 0) return;
     if (c.data() == a.data() || c.data() == b.data())
         throw std::invalid_argument("GPU matmul_transposed output must not alias an input");
     const auto m = a.size(0), n = b.size(0), k = a.size(1);
     if (k == 0) {
         c.zero();
+        if (bias) add_bias_inplace(c, *bias);
         return;
     }
     TensorDeviceGuard guard(device);
-    const auto column_tiles = (n - 1) / MATMUL_TILE + 1;
-    const auto tiles = ((m - 1) / MATMUL_TILE + 1) * column_tiles;
+    if (m <= 16) {
+        matmul_small_kernel<<<static_cast<unsigned int>((m * n + 3) / 4), 128>>>(
+            a.data(), b.data(), c.data(), m, n, k, bias ? bias->data() : nullptr);
+        check_cuda_error(cudaGetLastError(), "GPU small matmul kernel");
+        return;
+    }
+    const auto tile = m >= 64 ? 64 : 32;
+    const auto tiles = ((m + tile - 1) / tile) * ((n + tile - 1) / tile);
     const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(tiles, 65535));
-    matmul_transposed_kernel<<<blocks, dim3(MATMUL_TILE, MATMUL_TILE)>>>(
-        a.data(), b.data(), c.data(), m, n, k, column_tiles, tiles);
+    if (tile == 64)
+        matmul_tensor_kernel<64><<<blocks,512>>>(a.data(), b.data(), c.data(), m, n, k,
+                                               nullptr, nullptr, bias ? bias->data() : nullptr);
+    else
+        matmul_tensor_kernel<32><<<blocks,128>>>(a.data(), b.data(), c.data(), m, n, k,
+                                               nullptr, nullptr, bias ? bias->data() : nullptr);
     check_cuda_error(cudaGetLastError(), "GPU matmul_transposed kernel");
+}
+
+void grouped_matmul(const DeviceTensor& a, const DeviceTensor& weights, DeviceTensor& c,
+                    const int* counts, const int* offsets) {
+    if (a.ndim() != 2 || weights.ndim() != 3 || c.ndim() != 2 || !counts || !offsets ||
+        a.size(1) != weights.size(2) || c.size(0) != a.size(0) || c.size(1) != weights.size(1))
+        throw std::invalid_argument("GPU grouped matmul shape mismatch");
+    const int device = ops_device({&a, &weights, &c});
+    if (c.size() == 0) return;
+    TensorDeviceGuard guard(device);
+    const auto m = a.size(0), n = weights.size(1), k = weights.size(2);
+    if (m <= weights.size(0) * 8) {
+        const auto blocks = static_cast<unsigned int>(std::min<std::size_t>((m * n + 3) / 4, 1024));
+        grouped_small_kernel<<<blocks,128>>>(a.data(), weights.data(), c.data(), m, n, k, weights.size(0), offsets);
+        check_cuda_error(cudaGetLastError(), "GPU grouped warp matmul kernel");
+        return;
+    }
+    const bool large = m >= weights.size(0) * 64;
+    const auto columns = (n + (large ? 63 : 31)) / (large ? 64 : 32);
+    const auto blocks = static_cast<unsigned int>(std::min<std::size_t>((n + 3) / 4,
+                                                   std::max<std::size_t>(64, columns * 4)));
+    const dim3 grid(blocks, static_cast<unsigned int>(weights.size(0)));
+    if (large)
+        matmul_tensor_kernel<64><<<grid,512>>>(a.data(), weights.data(), c.data(), m, n, k, counts, offsets, nullptr);
+    else
+        matmul_tensor_kernel<32><<<grid,128>>>(a.data(), weights.data(), c.data(), m, n, k, counts, offsets, nullptr);
+    check_cuda_error(cudaGetLastError(), "GPU grouped matmul kernel");
+}
+
+void silu_mul_inplace(DeviceTensor& gate, const DeviceTensor& up) {
+    if (gate.shape() != up.shape()) throw std::invalid_argument("GPU silu-mul shape mismatch");
+    const int device = ops_device({&gate, &up});
+    if (gate.size() == 0) return;
+    TensorDeviceGuard guard(device);
+    silu_mul_kernel<<<ops_blocks(gate.size()), OPS_THREADS>>>(gate.data(), up.data(), gate.size());
+    check_cuda_error(cudaGetLastError(), "GPU fused silu-mul kernel");
 }
 
 void add_inplace(DeviceTensor& a, const DeviceTensor& b) {
@@ -530,7 +737,7 @@ void layer_norm(const DeviceTensor& x, const DeviceTensor& weight, const DeviceT
     const auto width = weight.size();
     const auto rows = x.size() / width;
     const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(rows, 65535));
-    layer_norm_kernel<<<blocks, OPS_THREADS>>>(
+    layer_norm_kernel<<<blocks, OPS_THREADS, width * sizeof(float)>>>(
         x.data(), weight.data(), bias.data(), y.data(), rows, width, eps);
     check_cuda_error(cudaGetLastError(), "GPU layer_norm kernel");
 }
@@ -538,7 +745,7 @@ void layer_norm(const DeviceTensor& x, const DeviceTensor& weight, const DeviceT
 void apply_rope(DeviceTensor& q, DeviceTensor& k, std::size_t seq_len,
                 std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
                 float theta, std::size_t position_offset, std::size_t sequence_length,
-                const int* positions) {
+                const int* positions, const float* table) {
     const auto maximum = std::numeric_limits<std::size_t>::max();
     if (sequence_length == 0) sequence_length = seq_len;
     if (head_dim == 0 || head_dim % 2 != 0 || q_heads == 0 || kv_heads == 0 ||
@@ -558,8 +765,19 @@ void apply_rope(DeviceTensor& q, DeviceTensor& k, std::size_t seq_len,
     const auto q_pairs = q.size() / 2;
     const auto pairs = q_pairs + k.size() / 2;
     rope_kernel<<<ops_blocks(pairs), OPS_THREADS>>>(q.data(), k.data(), q_pairs, pairs,
-        q_heads, kv_heads, head_dim, theta, position_offset, sequence_length, positions);
+        q_heads, kv_heads, head_dim, theta, position_offset, sequence_length, positions, table);
     check_cuda_error(cudaGetLastError(), "GPU apply_rope kernel");
+}
+
+void build_rope_table(DeviceTensor& table, float theta) {
+    if (table.ndim() != 2 || table.size(1) == 0 || table.size(1) % 2 != 0 ||
+        !std::isfinite(theta) || theta <= 0)
+        throw std::invalid_argument("invalid RoPE table shape or theta");
+    if (table.size() == 0) return;
+    TensorDeviceGuard guard(table.device());
+    rope_table_kernel<<<ops_blocks(table.size() / 2),OPS_THREADS>>>(
+        table.data(), table.size(0), table.size(1), theta);
+    check_cuda_error(cudaGetLastError(), "GPU RoPE table kernel");
 }
 
 } // namespace tensor_ops

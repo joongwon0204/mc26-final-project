@@ -6,7 +6,7 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 
 - MPI rank 0이 대기 중인 요청을 최대 8개씩 받아 단일 GPU에서 FP32 배치 추론을 수행한다.
 - `DeviceTensor`는 CUDA 메모리 소유권, CPU↔GPU/동일 GPU 내 복사, reshape, fill/zero를 지원한다.
-- `tensor_ops`의 GPU 오버로드 7개와 GPU Embedding·Attention·MoE를 레이어 및 모델에 연결했다.
+- GPU Embedding·Attention·MoE를 연결하고 보정 Tensor Core 행렬곱·grouped MoE·연산 결합·CUDA 메모리 풀을 적용했다. 가중치·KV cache는 FP32로 유지한다.
 - 기본 배칭과 FP32 KV cache를 구현했다. Prefix cache, MPI 요청 분배, 부하·priority 기반 배치 정책은 아직 구현하지 않았다.
 - FP32 가중치 약 14GiB, 입력 길이 6~32토큰, 최대 생성 길이 8토큰.
 
@@ -17,6 +17,7 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 - [x] 한 GPU에서 FP32 추론을 구현하고 validation 통과
 - [x] 최대 8개 요청을 함께 계산하는 기본 배칭 구현
 - [x] 레이어별 KV cache 및 1토큰 incremental decode 구현
+- [x] 단일 GPU 행렬곱·MoE·메모리 관리·Attention 최적화
 - [ ] 요청 간 prefix cache 구현
 - [ ] 2노드 × 4 GPU에 모델을 복제하는 8-way data parallel inference 구현
 - [ ] 중앙 대기열과 GPU별 배치 실행 및 결과 회수 구현
@@ -50,7 +51,9 @@ NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 1 -v
 
 토큰 ID를 GPU로 전달하고 Embedding → DecoderLayer 32개 → 최종 LayerNorm → LM Head를 GPU에서 계산한다. 레이어 입출력은 2차원 `DeviceTensor`이며 hidden state와 Q/K/V, expert 입력·출력은 GPU에 유지한다. 최종 logits는 CPU로 복사해 기존 greedy argmax·EOS 처리와 채점 출력 형식을 사용한다.
 
-Attention은 causal mask·GQA·sliding window를 적용한 점수를 공유 메모리에 보관하고 softmax와 V 가중합을 계산한다. MoE는 GPU에서 점수를 반올림하고 기존 tie 규칙으로 expert 2개를 선택한다. GPU routing 결과에서 expert별 토큰 수 16개(64바이트)만 CPU로 가져와 실행 크기를 정하고, 입력 gather·expert MLP·0.5/0.5 combine은 GPU에서 실행한다. Expert는 번호 순서대로 실행해 누적 순서를 유지한다.
+Q/K/V projection은 가중치와 bias를 합쳐 한 번의 행렬곱으로 계산한다. RoPE와 KV cache 기록도 한 커널로 처리하며, 모델 초기화 시 위치별 sin/cos 테이블을 GPU에 한 번 계산해 재사용한다. Attention은 warp 단위로 Q·K 내적을 계산하고 causal mask·GQA·sliding window를 적용한다.
+
+MoE는 router 점수만 CPU 기준 FP32 누적 순서로 계산하고 기존 반올림·tie 규칙으로 expert 2개를 선택한다. Expert별 개수·prefix offset·토큰 배치를 모두 GPU에서 계산하므로 제어 정보를 CPU로 가져오지 않는다. 16개 expert의 가중치를 묶어 W1·W3·W2를 각각 grouped 행렬곱으로 실행하고 SiLU와 곱셈도 결합했다. 최종 0.5/0.5 합산은 expert 번호 순서를 유지한다.
 
 배치는 `online_dequeue_requests(..., 8)`로 큐에 도착한 요청을 최대 8개 가져온다. 큐가 비어 있으면 첫 요청까지 기다리며, 8개를 채우기 위한 추가 대기시간은 없다. 현재 순서는 FIFO이며 EMA·priority 정책은 적용하지 않는다.
 
@@ -58,9 +61,9 @@ Attention은 causal mask·GQA·sliding window를 적용한 점수를 공유 메�
 
 Prefill에서 32개 레이어의 K/V를 GPU에 저장하고 첫 출력 토큰을 얻는다. 이후에는 이전에 생성한 토큰 하나씩만 Embedding부터 LM Head까지 계산하며, 요청별 절대 위치에 새 K/V를 추가하고 과거 K/V를 재사용한다. 입력 길이가 다른 요청은 각자 실제 입력 길이부터 decode를 이어가므로 짧은 입력의 패딩을 참조하지 않는다. 출력 8개에는 prefill 1회와 1토큰 decode 7회가 필요하다.
 
-배치마다 각 레이어에 `KVCache {key, value}`를 할당하고 배치 종료 시 해제한다. 각 텐서는 `[batch * capacity, 512]` FP32이며 `capacity = 최대 입력 길이 + 출력 한도 - 1`이다. 제공 입력의 최대 길이 32와 출력 한도 8에서는 요청당 최대 39토큰, 모든 레이어의 K/V 합계 4.875MiB를 예약한다. 실행 중인 배치에 새 요청을 추가하지 않는다. EOS 요청은 출력 생성을 중단하되 캐시 슬롯을 고정하려고 해당 행의 계산은 배치가 끝날 때까지 유지한다. 요청 간 prefix 공유는 아직 없다.
+배치마다 각 레이어에 K/V 텐서와 공용 RoPE 테이블 포인터를 담은 `KVCache`를 할당하고 배치 종료 시 해제한다. 각 텐서는 `[batch * capacity, 512]` FP32이며 `capacity = 최대 입력 길이 + 출력 한도 - 1`이다. 제공 입력의 최대 길이 32와 출력 한도 8에서는 요청당 최대 39토큰, 모든 레이어의 K/V 합계 4.875MiB를 예약한다. 실행 중인 배치에 새 요청을 추가하지 않는다. EOS 요청은 출력 생성을 중단하되 캐시 슬롯을 고정하려고 해당 행의 계산은 배치가 끝날 때까지 유지한다. 요청 간 prefix 공유는 아직 없다.
 
-GPU 연산은 각 함수당 구현 하나만 사용한다. MoE의 반올림 경계에서 expert 선택이 바뀌지 않도록 CPU 기준의 FP32 누적 순서를 유지한다. 실행 코드는 과제에서 수정 가능한 원본 파일에만 두고, 테스트만 `tests/`에 별도로 둔다.
+별도 Fast/Reference 실행 모드는 없다. 작은 행렬은 warp 내적으로, 큰 행렬은 크기에 따라 32×32 또는 64×64 Tensor Core 타일로 계산한다. FP32 값을 두 TF32 성분으로 나누고 네 교차항을 FP32에 누적해 단순 TF32의 정밀도 손실을 보정한다. 병렬 reduction과 FMA 때문에 이전 기준 구현과 비트 단위로 같지는 않으며 정확도는 제공된 전체 토큰·logits validation으로 판정한다. 실행 코드는 과제에서 수정 가능한 원본 파일에만 두고, 테스트만 `tests/`에 별도로 둔다.
 
 ```bash
 make
@@ -77,7 +80,7 @@ NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 64 -v -o obj/gpu-validation
 
 레이어 테스트는 CPU Attention과 비교해 GQA, causal mask, 2047-token window 경계, 최대 context 길이와 배치 내 요청 간 격리를 검사한다. KV cache는 prefill 후 가변 길이 요청에 3개 토큰을 이어 붙이고 마지막 슬롯까지 검증하며, 저장한 K/V와 decode Attention을 독립적인 CPU 전체 prefix 계산과 비교한다. MoE의 rounding/tie 경계와 expert별 token packing·결과 합산도 CPU 기준과 비교한다.
 
-검증 결과: GPU 1장·MPI rank 1개·seed 42에서 64개 요청의 생성 토큰과 decode logits validation 통과(`0/64` 불일치). 최대 절대 logits 오차는 `1.75476e-4`, 평균 절대 오차는 `1.60384e-5`였다. GPU ops와 레이어 커널은 CUDA memcheck의 오류·누수 및 racecheck의 경쟁 상태가 모두 0건이었다. 이 결과는 단일 GPU 기준 경로에 대한 검증이며 최종 1024-request 성능 측정은 후속 최적화 단계에서 진행한다.
+최적화 전 기준 구현 검증 결과: GPU 1장·MPI rank 1개·seed 42에서 64개 요청의 생성 토큰과 decode logits validation 통과(`0/64` 불일치). 최대 절대 logits 오차는 `1.75476e-4`, 평균 절대 오차는 `1.60384e-5`였다. GPU ops와 레이어 커널은 CUDA memcheck의 오류·누수 및 racecheck의 경쟁 상태가 모두 0건이었다. 이 문단은 최적화 전 기준 구현의 검증이며, 1024개 요청의 최적화 검증 결과는 아래에 기록했다.
 
 기본 배칭 적용 후에도 같은 64개 요청에서 `0/64` 불일치로 validation을 통과했으며, 생성 토큰과 logits 출력 파일은 요청별 실행 결과와 바이트 단위로 동일했다. 전체 처리 시간은 `101.688292초 → 29.550727초`(약 3.44배), throughput은 `0.629374 → 2.165767 requests/sec`, priority 가중 E2E는 `49.536222초 → 15.697758초`였다. 모델 로딩 시간은 측정에서 제외한다. 이는 GPU 1장·seed 42의 단일 실행 비교이며, 단일 요청의 추론 시간이 3.44배 줄었다는 뜻은 아니다. 배칭 변경 후 GPU ops·레이어 커널의 memcheck 오류·누수와 racecheck 경쟁 상태도 모두 0건이었다.
 
@@ -88,6 +91,8 @@ KV cache 적용 후 같은 조건(최대 배치 8, GPU 1장, seed 42, 64개 요�
 `tests/batch_latency_test.cu`는 실제 `decode_batch()`를 호출한다. RTX 3090 1장·MPI rank 1개에서 모델을 한 번 로딩하고 배치 크기마다 워밍업 1회 후 3회 측정했다. 제공된 32토큰 입력 38개를 파일 순서대로 사용하며 배치가 38보다 크면 순환해서 재사용한다. 워밍업과 모든 측정에서 생성된 8토큰을 제공 정답과 비교했다.
 
 아래 E2E는 배치 실행 시작부터 모든 요청의 8토큰과 logits가 CPU에 준비되고 KV cache가 해제될 때까지의 벽시계 시간이다. KV 할당·초기화, prefill 1회, 1토큰 decode 7회, CPU argmax와 logits 복사를 포함한다. 모델 로딩·워밍업·요청 수집 대기·정답 검증·파일 저장은 제외한다. 온라인 평가의 도착 시각 기준 E2E에는 큐 대기시간이 추가된다. 서버의 dequeue 상한은 계속 8이며 아래 측정은 준비된 고정 배치를 직접 실행한 결과다.
+
+최적화 전 기준 커밋 `10bd8c6`의 측정값이다.
 
 | 배치 | E2E 평균(초) | 3회 최소–최대(초) | 처리량(requests/sec) |
 |---:|---:|---:|---:|
@@ -110,12 +115,45 @@ OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=
   srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=2 --gres=gpu:1 \
   --mem=4G --time=00:05:00 mpirun --bind-to none --np 1 \
   --mca pml ucx --mca osc ucx --mca btl self \
-  ./obj/batch_latency_test obj/batch_latency_32_8.csv
+  ./obj/batch_latency_test obj/batch_latency_optimized.csv
 ```
+
+### 단일 GPU 커널 최적화 결과
+
+같은 RTX 3090 1장·입력 32토큰·출력 8토큰·배치별 워밍업 1회 후 3회 평균으로 비교했다. 모든 측정에서 생성된 8토큰이 제공 정답과 같았다. 모델 로딩과 온라인 큐 대기는 제외하며 KV 할당·GPU 연산·CPU argmax·logits 복사·KV 해제를 포함한다.
+
+| 배치 | 최적화 전(초) | 최적화 후(초) | 속도 향상 | 후 처리량(req/s) |
+|---:|---:|---:|---:|---:|
+| 1 | 0.730456 | 0.130244 | 5.61× | 7.678 |
+| 2 | 0.827561 | 0.188923 | 4.38× | 10.586 |
+| 4 | 1.113475 | 0.249133 | 4.47× | 16.056 |
+| 8 | 1.527536 | 0.363726 | 4.20× | 21.995 |
+| 16 | 1.947006 | 0.606698 | 3.21× | 26.372 |
+| 32 | 2.668087 | 0.837384 | 3.19× | 38.214 |
+| 64 | 3.815975 | 1.551935 | 2.46× | 41.239 |
+| 128 | 6.119980 | 2.452230 | 2.50× | 52.197 |
+
+최적화 전 프로파일의 GPU 커널 시간 중 행렬곱 비중은 배치 1에서 86.1%, 배치 32에서 91.2%였다. 큰 레지스터 타일을 모든 작은 행렬에 적용한 초기 실험은 오히려 느려져 제거했다. TF32 성분을 세 개로 늘린 보정은 불일치를 줄이지 못하고 지연이 늘어 채택하지 않았다. 대신 router 점수의 기준 누적 순서를 유지해 정확도 여유를 확보했다. 최종 경로는 작은 행렬의 warp 내적·큰 행렬의 보정 Tensor Core, GPU 내부 MoE 작업 분배, QKV·RoPE·KV 저장 결합, bias·SiLU 결합과 메모리 풀을 사용한다.
+
+최적화 후 전체 모델 검증은 GPU 1장·최대 dequeue 배치 8·1024개 요청으로 seed 42~46을 각각 실행했다. 불일치 허용치는 실행당 5개이며 모두 통과했다. 병렬 연산 때문에 기준 구현과 비트 단위로 같지는 않다. 아래 온라인 E2E는 큐 대기를 포함하므로 위 고정 배치 실행시간과 구분한다.
+
+| Seed | 불일치/1024 | 전체 처리 시간(초) | Priority 가중 E2E(초) | 패널티 적용 E2E(초) |
+|---:|---:|---:|---:|---:|
+| 42 | 2 | 46.092739 | 22.734759 | 23.189454 |
+| 43 | 2 | 46.191656 | 22.660210 | 23.113414 |
+| 44 | 3 | 46.384361 | 22.677192 | 23.357508 |
+| 45 | 4 | 46.276731 | 22.715539 | 23.624161 |
+| 46 | 4 | 46.483348 | 23.011239 | 23.931689 |
+
+기존 seed 42·64개 검증도 `0/64` 불일치로 통과했다. 전체 처리 시간은 KV cache 기준 구현의 `12.385267초 → 3.286883초`, priority 가중 E2E는 `6.144800초 → 1.157228초`였다. DeviceTensor·GPU ops·layer ops는 memcheck 오류·누수 0건, GPU ops·layer ops는 racecheck 오류·경고 0건이었다. GPU 2장 환경의 선택 복원도 통과했고 실제 모델 1-request initcheck는 미초기화 읽기 0건이었다. 행렬곱은 CPU 근사 비교와 모든 출력 원소의 독립 double 누적으로 검증한다.
+
+Nsight의 배치 1 추론 구간에서 커널 호출은 `10,587회 → 4,384회`로 줄었고, MoE 개수의 CPU 복사를 제거해 전체 CUDA memcpy 호출은 `288회 → 32회`로 줄었다. `cudaFree`의 동기 대기를 stream-ordered 메모리 풀로 바꿨다. API 대기 시간과 GPU 커널 시간은 겹치므로 합산하지 않는다.
 
 ## DeviceTensor
 
 기존 `Tensor`는 CPU 데이터와 채점 결과용으로 유지한다. `DeviceTensor(shape)`는 현재 선택된 CUDA GPU에 FP32 메모리를 확보하고 0으로 초기화한다. `data()`는 GPU 포인터이므로 CPU에서 역참조하지 않는다.
+
+`DeviceTensor(shape, false)`는 곧바로 덮어쓰는 출력과 가중치 업로드 버퍼의 초기화를 생략한다. 기본 CUDA 메모리 풀의 `cudaMallocAsync/cudaFreeAsync`로 할당·해제를 같은 stream 순서에 등록하고, 해제한 공간을 풀에 유지해 재사용한다.
 
 `copy_from_host()`와 `copy_from_device()`는 shape가 같은 텐서 사이에서 복사하며, GPU 간 복사는 지원하지 않는다. `copy_to_host()`는 필요하면 CPU 목적지를 재할당한다. `to_host()`는 복사한 CPU `Tensor`를 반환한다. 복사 생성/대입은 금지하고 이동으로 소유권을 전달한다.
 
@@ -133,12 +171,14 @@ srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:2 --time=00:03:00 \
 
 ## GPU tensor_ops
 
-`Tensor`와 `DeviceTensor`에 같은 `tensor_ops` 함수 이름을 사용한다. 인자 타입에 따라 CPU/GPU 구현이 선택된다. GPU 함수는 출력 텐서를 미리 할당해서 전달하며, 비어 있지 않은 모든 인자가 같은 GPU에 있어야 한다. 중간 CPU 복사 없이 기본 CUDA stream에 작업을 등록한다.
+`Tensor`와 `DeviceTensor`의 기본 연산은 같은 `tensor_ops` 함수 이름을 사용한다. 인자 타입에 따라 CPU/GPU 구현이 선택된다. GPU 함수는 출력 텐서를 미리 할당해서 전달하며, 비어 있지 않은 모든 인자가 같은 GPU에 있어야 한다. 중간 CPU 복사 없이 기본 CUDA stream에 작업을 등록한다.
 
-- `matmul_transposed`: FP32 공유 메모리 16×16 타일 행렬곱. 출력과 입력은 서로 달라야 한다.
+- `matmul_transposed`: 작은 행렬은 warp 병렬 내적, 큰 행렬은 FP32 보정 Tensor Core 타일을 사용한다. 선택 bias를 마지막 저장에 결합한다. 출력과 입력은 서로 달라야 한다.
+- `grouped_matmul`: expert별 GPU 개수·offset과 `[experts,N,K]` 가중치로 묶인 행렬곱을 실행한다. 작은 expert 작업은 공용 warp 작업 목록으로 분배한다.
+- `silu_mul_inplace`: SiLU와 up projection의 원소별 곱을 한 커널로 처리한다.
 - `add_inplace`, `add_bias_inplace`, `mul`, `silu`: 원소별 커널. `mul(a,b,a)`와 `silu(x,x)`를 지원한다. SiLU의 exp는 CPU 기준 구현과 같이 double로 계산한 뒤 float로 변환한다.
-- `layer_norm`: GPU에서 행별 평균·분산을 CPU와 같은 순서로 구하고 affine 변환을 병렬 적용한다. `layer_norm(x,w,b,eps,x)`를 지원한다.
-- `apply_rope`: Q/K의 head 절반씩을 짝지어 회전한다. 선택 인자 `position_offset`은 공통 시작 위치이고 기본 0이다. `sequence_length`마다 위치가 다시 시작하며, GPU의 `positions[batch]`를 전달하면 요청마다 다른 절대 위치에서 이어갈 수 있다. Q/K는 별도 텐서여야 한다.
+- `layer_norm`: 행을 공유 메모리에 읽고 평균·분산을 warp와 block 단위로 병렬 합산한다. `layer_norm(x,w,b,eps,x)`를 지원한다.
+- `apply_rope`: Q/K의 head 절반씩을 짝지어 회전한다. 선택 인자 `position_offset`은 공통 시작 위치이고 기본 0이다. `sequence_length`마다 위치가 다시 시작하며, GPU의 `positions[batch]`를 전달하면 요청마다 다른 절대 위치에서 이어갈 수 있다. Q/K는 별도 텐서여야 한다. `build_rope_table`은 위치별 sin/cos를 사전 계산하며 `apply_rope`에서 이 GPU 테이블을 선택적으로 재사용할 수 있다. 모델은 QKV·RoPE·KV 저장을 결합한 커널에서 같은 테이블을 사용한다.
 
 FP32 reduction 순서와 FMA에 따른 CPU/GPU 수치 차이가 있을 수 있다. 기본 연산 검증은 전체 모델의 토큰·logits validation을 대체하지 않는다.
 
@@ -154,7 +194,7 @@ OMP_NUM_THREADS=4 srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 \
   --tool racecheck --error-exitcode 1 ./obj/device_ops_test --small-matmul
 ```
 
-기본 테스트는 실제 모델 차원의 행렬곱, 타일 경계, 제자리 연산, 빈 텐서와 잘못된 입력, RoPE 시작 위치, MLP→residual→LayerNorm 연속 실행, 다른 GPU의 잘못된 인자와 GPU 선택 복원을 검사한다. Racecheck에서는 큰 행렬곱을 제외하고 같은 커널의 타일 경계와 공유 메모리 동기화를 검사한다.
+기본 테스트는 실제 모델 차원의 행렬곱을 모든 출력 원소의 독립 double 누적으로 검사하고, 32/64 타일 경계와 grouped expert의 빈 그룹·불균일 크기, bias 결합·RoPE 테이블, 제자리 연산, 빈 텐서와 잘못된 입력, RoPE 시작 위치, MLP→residual→LayerNorm 연속 실행, 다른 GPU의 잘못된 인자와 GPU 선택 복원을 검사한다. Racecheck에서는 큰 행렬곱을 제외하고 같은 커널의 타일 경계와 공유 메모리 동기화를 검사한다.
 
 ## 과제 제약
 

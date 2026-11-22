@@ -18,26 +18,18 @@ private:
     DeviceTensor bias_;
 };
 
-class PhiMLP {
-public:
-    PhiMLP(const ModelLoader& loader, const std::string& prefix);
-    void forward(const DeviceTensor& x, DeviceTensor& y) const;
-private:
-    DeviceTensor w1_, w2_, w3_;
-};
-
 class PhiMoE {
 public:
     PhiMoE(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const DeviceTensor& x, DeviceTensor& y) const;
 private:
-    DeviceTensor gate_;
-    std::vector<PhiMLP> experts_;
+    DeviceTensor gate_, w1_, w2_, w3_;
 };
 
 // Per-layer FP32 K/V, each [batch * capacity, kv_heads * head_dim].
 struct KVCache {
     DeviceTensor key, value;
+    const float* rope = nullptr;
 };
 
 class PhiAttention {
@@ -47,7 +39,8 @@ public:
                  std::size_t sequence_length, KVCache& cache,
                  const int* positions) const;
 private:
-    Linear q_proj_, k_proj_, v_proj_, o_proj_;
+    DeviceTensor qkv_weight_, qkv_bias_;
+    Linear o_proj_;
 };
 
 class PhiDecoderLayer {
@@ -64,6 +57,8 @@ private:
 };
 
 namespace layer_ops {
+// Router projection preserves the reference's FP32 accumulation order.
+void router_scores(const DeviceTensor& x, const DeviceTensor& weight, DeviceTensor& scores);
 // Q rows: batch * sequence_length; K/V rows: batch * cache_capacity.
 // Zero lengths use the query length. Optional GPU positions[batch] are offsets;
 // each must be nonnegative and position + sequence_length <= cache_capacity.
@@ -78,7 +73,8 @@ void grouped_query_attention(const DeviceTensor& q, const DeviceTensor& k,
 void cache_kv(const DeviceTensor& k, const DeviceTensor& v, KVCache& cache,
               std::size_t sequence_length, const int* positions);
 // Buffers: counts[NUM_EXPERTS], assignments[NUM_EXPERTS*S], on the current GPU.
-void route_tokens(const DeviceTensor& scores, int* counts, int* assignments);
+void route_tokens(const DeviceTensor& scores, int* counts, int* assignments,
+                  int* slots = nullptr);
 // Token indices must be distinct within one expert and in range.
 void gather_expert(const DeviceTensor& x, const int* tokens, DeviceTensor& packed);
 void combine_expert(const DeviceTensor& packed, const int* tokens, DeviceTensor& y);

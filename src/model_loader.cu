@@ -47,7 +47,7 @@ Tensor ModelLoader::load(const std::string& name) const {
 
 DeviceTensor ModelLoader::load_device(const std::string& name) const {
     const Tensor host = load(name);
-    DeviceTensor device(host.shape());
+    DeviceTensor device(host.shape(), false);
     device.copy_from_host(host);
     return device;
 }

@@ -70,9 +70,10 @@ void compare(const std::string& name, const DeviceTensor& actual, const Tensor& 
 }
 
 void test_matmul(bool small_only) {
-    const std::array<std::array<std::size_t, 3>, 7> shapes{{
+    const std::array<std::array<std::size_t, 3>, 9> shapes{{
         {{1, 1, 1}}, {{1, 13, 37}}, {{17, 19, 23}}, {{3, 31, 16}},
-        {{1, 448, 4096}}, {{6, 512, 4096}}, {{32, 448, 4096}}
+        {{1, 448, 4096}}, {{6, 512, 4096}}, {{32, 448, 4096}},
+        {{65, 67, 39}}, {{128, 512, 4096}}
     }};
     for (const auto& shape : shapes) {
         const auto m = shape[0], n = shape[1], k = shape[2];
@@ -85,12 +86,21 @@ void test_matmul(bool small_only) {
         DeviceTensor dc({m, n});
         dc.fill(123.0f); // Matmul must overwrite the entire output.
         tensor_ops::matmul_transposed(da, db, dc);
-        compare("matmul", dc, expected, 0, 0);
+        // FMA and parallel dot reductions may differ from CPU accumulation order.
+        compare("matmul", dc, expected, 1.0e-4, 1.0e-4);
 
-        // Independently check selected dots against double accumulation.
+        const Tensor bias = values({n}, 29, 0.25f);
+        auto dbias = upload(bias);
+        Tensor biased = expected;
+        tensor_ops::add_bias_inplace(biased, bias);
+        tensor_ops::matmul_transposed(da, db, dc, &dbias);
+        compare("matmul-bias", dc, biased, 1.0e-4, 1.0e-4);
+        tensor_ops::matmul_transposed(da, db, dc);
+
+        // Check every output against double accumulation, independently of CPU FP32 order.
         const Tensor result = dc.to_host();
-        for (const auto row : {std::size_t{0}, m - 1}) {
-            for (const auto col : {std::size_t{0}, n / 2, n - 1}) {
+        for (std::size_t row = 0; row < m; ++row) {
+            for (std::size_t col = 0; col < n; ++col) {
                 double exact = 0;
                 for (std::size_t p = 0; p < k; ++p)
                     exact += static_cast<double>(a[row * k + p]) * b[col * k + p];
@@ -247,6 +257,14 @@ void test_rope() {
     tensor_ops::apply_rope(dpq, dpk, batch * length, qh, kh, d, 10000.0f, 0, length, device_positions.data());
     compare("rope-cache-q", dpq, packed_q, 3.0e-6, 3.0e-6);
     compare("rope-cache-k", dpk, packed_k, 3.0e-6, 3.0e-6);
+    DeviceTensor table({33, d}, false);
+    tensor_ops::build_rope_table(table, 10000.0f);
+    dpq = upload(values({batch * length, qh * d}, 127));
+    dpk = upload(values({batch * length, kh * d}, 131));
+    tensor_ops::apply_rope(dpq, dpk, batch * length, qh, kh, d, 10000.0f, 0, length,
+                           device_positions.data(), table.data());
+    compare("rope-table-q", dpq, packed_q, 3.0e-6, 3.0e-6);
+    compare("rope-table-k", dpk, packed_k, 3.0e-6, 3.0e-6);
 }
 
 void test_composed_mlp() {
@@ -310,6 +328,38 @@ void test_empty_and_invalid() {
                                               std::numeric_limits<std::size_t>::max()); });
 }
 
+void test_grouped_matmul(int first_count = 0) {
+    constexpr std::size_t experts = 16, n = 37, k = 35;
+    std::array<int, experts> counts{0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 13, 17, 1, 0, 0, 0};
+    counts[0] = first_count;
+    std::array<int, experts + 1> offsets{};
+    for (std::size_t e = 0; e < experts; ++e) offsets[e + 1] = offsets[e] + counts[e];
+    const auto rows = static_cast<std::size_t>(offsets.back());
+    const Tensor a = values({rows, k}, 137), weights = values({experts, n, k}, 139);
+    Tensor expected({rows, n});
+    for (std::size_t e = 0; e < experts; ++e) {
+        Tensor input({static_cast<std::size_t>(counts[e]), k}), weight({n, k});
+        Tensor result({static_cast<std::size_t>(counts[e]), n});
+        std::copy_n(a.data() + offsets[e] * k, input.size(), input.data());
+        std::copy_n(weights.data() + e * n * k, weight.size(), weight.data());
+        tensor_ops::matmul_transposed(input, weight, result);
+        std::copy_n(result.data(), result.size(), expected.data() + offsets[e] * n);
+    }
+    auto da = upload(a), dw = upload(weights);
+    DeviceTensor out(expected.shape(), false);
+    DeviceIntBuffer dc(experts), dp(experts + 1);
+    check_cuda(cudaMemcpy(dc.data(), counts.data(), sizeof(counts), cudaMemcpyHostToDevice));
+    check_cuda(cudaMemcpy(dp.data(), offsets.data(), sizeof(offsets), cudaMemcpyHostToDevice));
+    tensor_ops::grouped_matmul(da, dw, out, dc.data(), dp.data());
+    compare("grouped-matmul", out, expected);
+    Tensor gate = values({rows, n}, 149), up = values(gate.shape(), 151), fused(gate.shape());
+    auto dg = upload(gate), du = upload(up);
+    tensor_ops::silu(gate, fused);
+    tensor_ops::mul(fused, up, fused);
+    tensor_ops::silu_mul_inplace(dg, du);
+    compare("silu-mul", dg, fused);
+}
+
 void test_devices(int count) {
     if (count < 2) {
         std::cout << "Cross-device checks skipped: only one GPU visible\n";
@@ -359,6 +409,9 @@ int main(int argc, char** argv) {
         require(count > 0, "a CUDA GPU is required for GPU ops tests");
         check_cuda(cudaSetDevice(0));
         test_matmul(small_matmul);
+        test_grouped_matmul();
+        test_grouped_matmul(65);
+        test_grouped_matmul(1025);
         test_elementwise();
         test_layer_norm();
         test_rope();

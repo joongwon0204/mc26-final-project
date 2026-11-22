@@ -25,6 +25,7 @@ private:
     int device_;
     ModelLoader loader_;
     DeviceTensor embeddings_;
+    DeviceTensor rope_;
     DeviceTensor final_norm_weight_, final_norm_bias_;
     Linear lm_head_;
     std::vector<PhiDecoderLayer> layers_;

@@ -72,7 +72,7 @@ private:
 class DeviceTensor {
 public:
     DeviceTensor() noexcept = default;
-    explicit DeviceTensor(std::vector<std::size_t> shape);
+    explicit DeviceTensor(std::vector<std::size_t> shape, bool zero_initialize = true);
     ~DeviceTensor() noexcept;
 
     DeviceTensor(const DeviceTensor&) = delete;
@@ -115,7 +115,12 @@ namespace tensor_ops {
 // GPU overloads: preallocate outputs and keep all nonempty operands on one GPU.
 // Work is queued on that GPU's default stream; the caller's device is restored.
 // mul/silu/layer_norm allow output to alias input. Matmul does not.
-void matmul_transposed(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c);
+void matmul_transposed(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c,
+                       const DeviceTensor* bias = nullptr);
+// Expert weights [experts,N,K]; packed A/C rows are partitioned by GPU offsets/counts.
+void grouped_matmul(const DeviceTensor& a, const DeviceTensor& weights, DeviceTensor& c,
+                    const int* counts, const int* offsets);
+void silu_mul_inplace(DeviceTensor& gate, const DeviceTensor& up);
 void add_inplace(DeviceTensor& a, const DeviceTensor& b);
 void add_bias_inplace(DeviceTensor& a, const DeviceTensor& bias);
 void mul(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c);
@@ -127,5 +132,8 @@ void layer_norm(const DeviceTensor& x, const DeviceTensor& weight, const DeviceT
 void apply_rope(DeviceTensor& q, DeviceTensor& k, std::size_t seq_len,
                 std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
                 float theta, std::size_t position_offset = 0,
-                std::size_t sequence_length = 0, const int* positions = nullptr);
+                std::size_t sequence_length = 0, const int* positions = nullptr,
+                const float* table = nullptr);
+// table[position, 0:head_dim/2] = cos; remaining columns = sin.
+void build_rope_table(DeviceTensor& table, float theta);
 }

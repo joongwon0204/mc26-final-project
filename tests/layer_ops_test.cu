@@ -190,6 +190,15 @@ std::array<int, 2> reference_route(const float* logits) {
 }
 
 void test_routing_and_expert_packing() {
+    {
+        const Tensor input = values({11, 35}, 7), weight = values({mc26::NUM_EXPERTS, 35}, 11);
+        Tensor expected_scores({11, mc26::NUM_EXPERTS});
+        tensor_ops::matmul_transposed(input, weight, expected_scores);
+        auto di = upload(input), dw = upload(weight);
+        DeviceTensor actual(expected_scores.shape(), false);
+        layer_ops::router_scores(di, dw, actual);
+        compare(actual.to_host(), expected_scores, 0);
+    }
     constexpr std::size_t rows = 67, width = 13;
     Tensor scores = values({rows, mc26::NUM_EXPERTS}, 17);
     for (std::size_t i = 0; i < scores.size(); ++i) scores[i] *= 0.05f;

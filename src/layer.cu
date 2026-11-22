@@ -29,6 +29,7 @@ __global__ void attention_kernel(const float* q, const float* k, const float* v,
     __shared__ float maximum;
     __shared__ float denominator;
     const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid % 32, warp = tid / 32;
     const std::size_t q_width = q_heads * dim, kv_width = kv_heads * dim;
     const float scale = sqrtf(static_cast<float>(dim));
     for (std::size_t item = blockIdx.x; item < sequence * q_heads; item += gridDim.x) {
@@ -41,21 +42,24 @@ __global__ void attention_kernel(const float* q, const float* k, const float* v,
         const std::size_t kv_head = q_head / (q_heads / kv_heads);
         const std::size_t begin = position >= window ? position - window + 1 : 0;
         float local_maximum = -CUDART_INF_F;
-        for (std::size_t key = begin + tid; key <= position; key += blockDim.x) {
+        for (std::size_t key = begin + warp; key <= position; key += blockDim.x / 32) {
             float score = 0.0f;
-            for (std::size_t d = 0; d < dim; ++d)
-                score = __fadd_rn(score, __fmul_rn(q[query * q_width + q_head * dim + d],
-                                                  k[(key_base + key) * kv_width + kv_head * dim + d]));
-            scores[key] = __fdiv_rn(score, scale);
-            local_maximum = fmaxf(local_maximum, scores[key]);
+            for (std::size_t d = lane; d < dim; d += 32)
+                score = __fmaf_rn(q[query * q_width + q_head * dim + d],
+                                 k[(key_base + key) * kv_width + kv_head * dim + d], score);
+            for (int offset = 16; offset > 0; offset /= 2)
+                score += __shfl_down_sync(0xffffffff, score, offset);
+            if (lane == 0) {
+                scores[key] = __fdiv_rn(score, scale);
+                local_maximum = fmaxf(local_maximum, scores[key]);
+            }
         }
-        reduction[tid] = local_maximum;
+        if (lane == 0) reduction[warp] = local_maximum;
         __syncthreads();
-        for (unsigned int stride = THREADS / 2; stride > 0; stride /= 2) {
-            if (tid < stride) reduction[tid] = fmaxf(reduction[tid], reduction[tid + stride]);
-            __syncthreads();
+        if (tid == 0) {
+            maximum = reduction[0];
+            for (unsigned int i = 1; i < blockDim.x / 32; ++i) maximum = fmaxf(maximum, reduction[i]);
         }
-        if (tid == 0) maximum = reduction[0];
         __syncthreads();
         for (std::size_t key = begin + tid; key <= position; key += blockDim.x) {
             scores[key] = accurate_exp(scores[key] - maximum);
@@ -94,8 +98,55 @@ __global__ void cache_kv_kernel(const float* k, const float* v, float* cached_k,
     }
 }
 
+__global__ void qkv_rope_cache_kernel(const float* packed, float* q, float* cached_k,
+                                      float* cached_v, const float* rope, const int* positions,
+                                      std::size_t rows, std::size_t length, std::size_t capacity) {
+    constexpr auto q_width = mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM;
+    constexpr auto kv_width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
+    constexpr auto half = mc26::HEAD_DIM / 2, packed_width = q_width + 2 * kv_width;
+    const auto q_pairs = rows * q_width / 2, pairs = q_pairs + rows * kv_width / 2;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < pairs; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const bool query = i < q_pairs;
+        const auto pair = query ? i : i - q_pairs;
+        const auto heads = query ? mc26::NUM_ATTENTION_HEADS : mc26::NUM_KV_HEADS;
+        const auto row = pair / (heads * half), column = (pair / half % heads) * mc26::HEAD_DIM + pair % half;
+        const auto batch = row / length, position = static_cast<std::size_t>(positions[batch]) + row % length;
+        const auto source = row * packed_width + (query ? 0 : q_width) + column;
+        const float cosine = rope[position * mc26::HEAD_DIM + pair % half];
+        const float sine = rope[position * mc26::HEAD_DIM + half + pair % half];
+        const float first = packed[source], second = packed[source + half];
+        float* target = query ? q : cached_k;
+        const auto destination = query ? row * q_width + column : (batch * capacity + position) * kv_width + column;
+        target[destination] = __fsub_rn(__fmul_rn(first, cosine), __fmul_rn(second, sine));
+        target[destination + half] = __fadd_rn(__fmul_rn(second, cosine), __fmul_rn(first, sine));
+        if (!query) {
+            cached_v[destination] = packed[source + kv_width];
+            cached_v[destination + half] = packed[source + kv_width + half];
+        }
+    }
+}
+
+__global__ void router_scores_kernel(const float* x, const float* weight, float* scores,
+                                     std::size_t rows, std::size_t width) {
+    const auto lane = threadIdx.x % 32;
+    const auto warp = static_cast<std::size_t>(blockIdx.x) * 4 + threadIdx.x / 32;
+    for (std::size_t item = warp; item < rows * mc26::NUM_EXPERTS;
+         item += static_cast<std::size_t>(gridDim.x) * 4) {
+        const auto row = item / mc26::NUM_EXPERTS, expert = item % mc26::NUM_EXPERTS;
+        float sum = 0.0f;
+        for (std::size_t p = 0; p < width; p += 32) {
+            const float product = p + lane < width
+                ? __fmul_rn(x[row * width + p + lane], weight[expert * width + p + lane]) : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) sum = __fadd_rn(sum, __shfl_sync(0xffffffff, product, j));
+        }
+        if (lane == 0) scores[item] = sum;
+    }
+}
+
 __global__ void route_kernel(const float* logits, std::size_t rows,
-                              int* counts, int* assignments) {
+                              int* counts, int* assignments, int* slots) {
     const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     for (std::size_t token = start; token < rows; token += stride) {
@@ -120,9 +171,87 @@ __global__ void route_kernel(const float* logits, std::size_t rows,
             }
             const int slot = atomicAdd(counts + best, 1);
             assignments[static_cast<std::size_t>(best) * rows + slot] = static_cast<int>(token);
+            if (slots) slots[token * 2 + selection] = best * static_cast<int>(rows) + slot;
             first = best;
         }
     }
+}
+
+__global__ void expert_offsets_kernel(const int* counts, int* offsets, int* slots,
+                                      std::size_t rows) {
+    if (threadIdx.x == 0) {
+        offsets[0] = 0;
+        for (std::size_t e = 0; e < mc26::NUM_EXPERTS; ++e) offsets[e + 1] = offsets[e] + counts[e];
+    }
+    __syncthreads();
+    for (std::size_t row = threadIdx.x; row < rows; row += blockDim.x) {
+        int first = slots[row * 2], second = slots[row * 2 + 1];
+        if (first / rows > second / rows) { const int temporary = first; first = second; second = temporary; }
+        slots[row * 2] = offsets[first / rows] + first % rows;
+        slots[row * 2 + 1] = offsets[second / rows] + second % rows;
+    }
+}
+
+__global__ void gather_grouped_kernel(const float* x, const int* assignments,
+                                      const int* counts, const int* offsets, float* packed,
+                                      std::size_t rows, std::size_t width) {
+    const auto expert = blockIdx.y;
+    const auto count = static_cast<std::size_t>(counts[expert]);
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count * width; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const auto token = static_cast<std::size_t>(assignments[expert * rows + i / width]);
+        packed[static_cast<std::size_t>(offsets[expert]) * width + i] = x[token * width + i % width];
+    }
+}
+
+__global__ void combine_grouped_kernel(const float* packed, const int* slots, float* y,
+                                       std::size_t elements, std::size_t width) {
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < elements; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const auto row = i / width, column = i % width;
+        const float first = packed[static_cast<std::size_t>(slots[row * 2]) * width + column];
+        const float second = packed[static_cast<std::size_t>(slots[row * 2 + 1]) * width + column];
+        y[i] = __fadd_rn(__fadd_rn(0.0f, __fmul_rn(0.5f, first)), __fmul_rn(0.5f, second));
+    }
+}
+
+DeviceTensor load_expert_weights(const ModelLoader& loader, const std::string& base,
+                                 const char* matrix, std::size_t out, std::size_t in) {
+    DeviceTensor weights({mc26::NUM_EXPERTS, out, in}, false);
+    for (std::size_t e = 0; e < mc26::NUM_EXPERTS; ++e) {
+        const Tensor host = loader.load(base + ".experts." + std::to_string(e) + "." + matrix + ".weight");
+        if (host.shape() != std::vector<std::size_t>{out, in})
+            throw std::invalid_argument("expert weight shape mismatch");
+        check_cuda_error(cudaMemcpy(weights.data() + e * out * in, host.data(), host.size() * sizeof(float),
+                                     cudaMemcpyHostToDevice), "upload packed expert weights");
+    }
+    return weights;
+}
+
+DeviceTensor load_qkv(const ModelLoader& loader, const std::string& base, const std::string& kind) {
+    constexpr auto q_width = mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM;
+    constexpr auto kv_width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
+    const bool bias = kind == "bias";
+    Tensor packed(bias ? std::vector<std::size_t>{q_width + 2 * kv_width}
+                       : std::vector<std::size_t>{q_width + 2 * kv_width, mc26::HIDDEN_SIZE});
+    std::size_t offset = 0;
+    const std::array<const char*,3> names{"q_proj", "k_proj", "v_proj"};
+    const std::array<std::size_t,3> widths{q_width, kv_width, kv_width};
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto name = base + "." + names[i] + "." + kind;
+        const auto elements = widths[i] * (bias ? 1 : mc26::HIDDEN_SIZE);
+        if (!bias || loader.has(name)) {
+            const Tensor host = loader.load(name);
+            const auto shape = bias ? std::vector<std::size_t>{widths[i]}
+                                    : std::vector<std::size_t>{widths[i], mc26::HIDDEN_SIZE};
+            if (host.shape() != shape) throw std::invalid_argument("QKV weight shape mismatch");
+            std::copy_n(host.data(), host.size(), packed.data() + offset);
+        }
+        offset += elements;
+    }
+    DeviceTensor result(packed.shape(), false);
+    result.copy_from_host(packed);
+    return result;
 }
 
 __global__ void gather_kernel(const float* x, const int* tokens, float* packed,
@@ -146,6 +275,18 @@ __global__ void combine_kernel(const float* packed, const int* tokens, float* y,
 } // namespace
 
 namespace layer_ops {
+
+void router_scores(const DeviceTensor& x, const DeviceTensor& weight, DeviceTensor& scores) {
+    if (x.ndim() != 2 || weight.ndim() != 2 || scores.ndim() != 2 ||
+        weight.size(0) != mc26::NUM_EXPERTS || weight.size(1) != x.size(1) ||
+        scores.size(0) != x.size(0) || scores.size(1) != mc26::NUM_EXPERTS ||
+        x.device() != weight.device() || x.device() != scores.device())
+        throw std::invalid_argument("GPU router projection shape or device mismatch");
+    if (x.size(0) == 0) return;
+    const auto blocks = static_cast<unsigned int>(std::min<std::size_t>((scores.size() + 3) / 4, 1024));
+    router_scores_kernel<<<blocks,128>>>(x.data(), weight.data(), scores.data(), x.size(0), x.size(1));
+    check_cuda_error(cudaGetLastError(), "GPU router projection kernel");
+}
 
 void grouped_query_attention(const DeviceTensor& q, const DeviceTensor& k,
                              const DeviceTensor& v, DeviceTensor& out,
@@ -201,7 +342,7 @@ void cache_kv(const DeviceTensor& k, const DeviceTensor& v, KVCache& cache,
     check_cuda_error(cudaGetLastError(), "GPU KV cache append kernel");
 }
 
-void route_tokens(const DeviceTensor& scores, int* counts, int* assignments) {
+void route_tokens(const DeviceTensor& scores, int* counts, int* assignments, int* slots) {
     if (scores.ndim() != 2 || scores.size(1) != mc26::NUM_EXPERTS || counts == nullptr ||
         scores.size(0) > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
         (scores.size(0) != 0 && assignments == nullptr))
@@ -211,7 +352,7 @@ void route_tokens(const DeviceTensor& scores, int* counts, int* assignments) {
         return;
     }
     check_cuda_error(cudaMemset(counts, 0, mc26::NUM_EXPERTS * sizeof(int)), "zero expert counts");
-    route_kernel<<<blocks_for(scores.size(0)), THREADS>>>(scores.data(), scores.size(0), counts, assignments);
+    route_kernel<<<blocks_for(scores.size(0)), THREADS>>>(scores.data(), scores.size(0), counts, assignments, slots);
     check_cuda_error(cudaGetLastError(), "GPU MoE routing kernel");
 }
 
@@ -249,70 +390,54 @@ Linear::Linear(const ModelLoader& loader, const std::string& weight, const std::
 void Linear::forward(const DeviceTensor& x, DeviceTensor& y) const {
     if (x.ndim() != 2 || weight_.ndim() != 2 || x.size(1) != weight_.size(1))
         throw std::invalid_argument("GPU Linear expects [rows,input_size]");
-    DeviceTensor result({x.size(0), weight_.size(0)});
-    tensor_ops::matmul_transposed(x, weight_, result);
-    if (bias_.size()) tensor_ops::add_bias_inplace(result, bias_);
-    y = std::move(result);
-}
-
-PhiMLP::PhiMLP(const ModelLoader& loader, const std::string& prefix)
-    : w1_(loader.load_device(prefix + ".w1.weight")),
-      w2_(loader.load_device(prefix + ".w2.weight")),
-      w3_(loader.load_device(prefix + ".w3.weight")) {}
-
-void PhiMLP::forward(const DeviceTensor& x, DeviceTensor& y) const {
-    if (x.ndim() != 2 || x.size(1) != w1_.size(1))
-        throw std::invalid_argument("GPU PhiMLP expects [rows,hidden_size]");
-    DeviceTensor gate({x.size(0), w1_.size(0)}), up({x.size(0), w3_.size(0)});
-    tensor_ops::matmul_transposed(x, w1_, gate);
-    tensor_ops::silu(gate, gate);
-    tensor_ops::matmul_transposed(x, w3_, up);
-    tensor_ops::mul(gate, up, gate);
-    DeviceTensor result({x.size(0), w2_.size(0)});
-    tensor_ops::matmul_transposed(gate, w2_, result);
+    DeviceTensor result({x.size(0), weight_.size(0)}, false);
+    tensor_ops::matmul_transposed(x, weight_, result, bias_.size() ? &bias_ : nullptr);
     y = std::move(result);
 }
 
 PhiMoE::PhiMoE(const ModelLoader& loader, std::size_t layer_idx) {
     const std::string base = "model.layers." + std::to_string(layer_idx) + ".block_sparse_moe";
     gate_ = loader.load_device(base + ".gate.weight");
-    experts_.reserve(mc26::NUM_EXPERTS);
-    for (std::size_t e = 0; e < mc26::NUM_EXPERTS; ++e)
-        experts_.emplace_back(loader, base + ".experts." + std::to_string(e));
+    w1_ = load_expert_weights(loader, base, "w1", mc26::EXPERT_INTERMEDIATE_SIZE, mc26::HIDDEN_SIZE);
+    w2_ = load_expert_weights(loader, base, "w2", mc26::HIDDEN_SIZE, mc26::EXPERT_INTERMEDIATE_SIZE);
+    w3_ = load_expert_weights(loader, base, "w3", mc26::EXPERT_INTERMEDIATE_SIZE, mc26::HIDDEN_SIZE);
 }
 
 void PhiMoE::forward(const DeviceTensor& x, DeviceTensor& y) const {
     if (x.ndim() != 2 || x.size(1) != mc26::HIDDEN_SIZE)
         throw std::invalid_argument("GPU PhiMoE expects [rows,hidden_size]");
     const auto rows = x.size(0), width = x.size(1);
-    DeviceTensor result({rows, width});
+    DeviceTensor result({rows, width}, false);
     if (rows == 0) { y = std::move(result); return; }
-    DeviceTensor router({rows, mc26::NUM_EXPERTS});
-    tensor_ops::matmul_transposed(x, gate_, router);
+    DeviceTensor router({rows, mc26::NUM_EXPERTS}, false);
+    layer_ops::router_scores(x, gate_, router);
     DeviceIntBuffer counts(mc26::NUM_EXPERTS);
     DeviceIntBuffer assignments(mc26::NUM_EXPERTS * rows);
-    layer_ops::route_tokens(router, counts.data(), assignments.data());
-    // Only control metadata returns to the CPU; activations stay on the GPU.
-    std::array<int, mc26::NUM_EXPERTS> host_counts{};
-    check_cuda_error(cudaMemcpy(host_counts.data(), counts.data(), sizeof(host_counts),
-                                 cudaMemcpyDeviceToHost), "copy expert counts");
-    for (std::size_t e = 0; e < mc26::NUM_EXPERTS; ++e) {
-        const auto count = static_cast<std::size_t>(host_counts[e]);
-        if (count == 0) continue;
-        DeviceTensor input({count, width}), output;
-        const auto* tokens = assignments.data() + e * rows;
-        layer_ops::gather_expert(x, tokens, input);
-        experts_[e].forward(input, output);
-        // One stream and ascending expert order preserve CPU accumulation order.
-        layer_ops::combine_expert(output, tokens, result);
-    }
+    DeviceIntBuffer offsets(mc26::NUM_EXPERTS + 1), slots(rows * 2);
+    layer_ops::route_tokens(router, counts.data(), assignments.data(), slots.data());
+    expert_offsets_kernel<<<1,32>>>(counts.data(), offsets.data(), slots.data(), rows);
+    check_cuda_error(cudaGetLastError(), "GPU expert offsets kernel");
+    DeviceTensor input({rows * 2, width}, false);
+    const dim3 grid(static_cast<unsigned int>(std::min<std::size_t>((rows * width + 255) / 256, 128)),
+                    mc26::NUM_EXPERTS);
+    gather_grouped_kernel<<<grid,256>>>(x.data(), assignments.data(), counts.data(), offsets.data(),
+                                       input.data(), rows, width);
+    check_cuda_error(cudaGetLastError(), "GPU grouped expert gather kernel");
+    DeviceTensor gate({rows * 2, mc26::EXPERT_INTERMEDIATE_SIZE}, false), up(gate.shape(), false);
+    tensor_ops::grouped_matmul(input, w1_, gate, counts.data(), offsets.data());
+    tensor_ops::grouped_matmul(input, w3_, up, counts.data(), offsets.data());
+    tensor_ops::silu_mul_inplace(gate, up);
+    DeviceTensor output({rows * 2, width}, false);
+    tensor_ops::grouped_matmul(gate, w2_, output, counts.data(), offsets.data());
+    combine_grouped_kernel<<<blocks_for(result.size()),256>>>(output.data(), slots.data(),
+                                                              result.data(), result.size(), width);
+    check_cuda_error(cudaGetLastError(), "GPU grouped expert combine kernel");
     y = std::move(result);
 }
 
 PhiAttention::PhiAttention(const ModelLoader& loader, std::size_t layer_idx)
-    : q_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.q_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.q_proj.bias"),
-      k_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.k_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.k_proj.bias"),
-      v_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.v_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.v_proj.bias"),
+    : qkv_weight_(load_qkv(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn", "weight")),
+      qkv_bias_(load_qkv(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn", "bias")),
       o_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.o_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.o_proj.bias") {}
 
 void PhiAttention::forward(const DeviceTensor& x, DeviceTensor& y,
@@ -321,15 +446,26 @@ void PhiAttention::forward(const DeviceTensor& x, DeviceTensor& y,
     if (x.ndim() != 2 || x.size(1) != mc26::HIDDEN_SIZE)
         throw std::invalid_argument("GPU PhiAttention expects [rows,hidden_size]");
     const auto s = x.size(0);
-    DeviceTensor q, k, v; q_proj_.forward(x, q); k_proj_.forward(x, k); v_proj_.forward(x, v);
-    tensor_ops::apply_rope(q, k, s, mc26::NUM_ATTENTION_HEADS, mc26::NUM_KV_HEADS,
-        mc26::HEAD_DIM, mc26::ROPE_THETA, 0, sequence_length, positions);
     if (s == 0) { y = DeviceTensor({0, mc26::HIDDEN_SIZE}); return; }
-    layer_ops::cache_kv(k, v, cache, sequence_length, positions);
-    DeviceTensor out({s, mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM});
+    if (sequence_length == 0 || s % sequence_length != 0 || !positions || !cache.rope ||
+        cache.key.ndim() != 2 || cache.key.shape() != cache.value.shape() ||
+        cache.key.size(1) != mc26::NUM_KV_HEADS * mc26::HEAD_DIM ||
+        cache.key.size(0) % (s / sequence_length) != 0 ||
+        cache.key.size(0) / (s / sequence_length) < sequence_length ||
+        cache.key.device() != x.device() || cache.value.device() != x.device())
+        throw std::invalid_argument("invalid attention KV cache or positions");
+    const auto capacity = cache.key.size(0) / (s / sequence_length);
+    DeviceTensor packed({s, qkv_weight_.size(0)}, false);
+    tensor_ops::matmul_transposed(x, qkv_weight_, packed, &qkv_bias_);
+    DeviceTensor q({s, mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM}, false);
+    const auto pairs = s * (mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS) * mc26::HEAD_DIM / 2;
+    qkv_rope_cache_kernel<<<blocks_for(pairs),256>>>(packed.data(), q.data(), cache.key.data(),
+        cache.value.data(), cache.rope, positions, s, sequence_length, capacity);
+    check_cuda_error(cudaGetLastError(), "GPU QKV RoPE cache kernel");
+    DeviceTensor out({s, mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM}, false);
     layer_ops::grouped_query_attention(q, cache.key, cache.value, out, mc26::NUM_ATTENTION_HEADS,
         mc26::NUM_KV_HEADS, mc26::HEAD_DIM, mc26::SLIDING_WINDOW, sequence_length,
-        cache.key.size(0) / (s / sequence_length), positions);
+        capacity, positions);
     o_proj_.forward(out, y);
 }
 
@@ -343,12 +479,12 @@ PhiDecoderLayer::PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_id
 void PhiDecoderLayer::forward(const DeviceTensor& x, DeviceTensor& y,
                               std::size_t sequence_length, KVCache& cache,
                               const int* positions) const {
-    DeviceTensor normed(x.shape()), attn;
+    DeviceTensor normed(x.shape(), false), attn;
     tensor_ops::layer_norm(x, input_norm_weight_, input_norm_bias_, mc26::NORM_EPS,
                            normed);
     attention_.forward(normed, attn, sequence_length, cache, positions);
     tensor_ops::add_inplace(attn, x);
-    DeviceTensor post(attn.shape()), ff;
+    DeviceTensor post(attn.shape(), false), ff;
     tensor_ops::layer_norm(attn, post_norm_weight_, post_norm_bias_, mc26::NORM_EPS,
                            post);
     moe_.forward(post, ff);

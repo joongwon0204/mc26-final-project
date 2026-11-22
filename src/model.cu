@@ -46,9 +46,11 @@ PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file)
     : device_(select_model_device()),
       loader_(model_file),
       embeddings_(loader_.load_device("model.embed_tokens.weight")),
+      rope_({mc26::MAX_POSITION_EMBEDDINGS, mc26::HEAD_DIM}, false),
       final_norm_weight_(loader_.load_device("model.norm.weight")),
       final_norm_bias_(loader_.load_device("model.norm.bias")),
       lm_head_(loader_, "lm_head.weight", "lm_head.bias") {
+    tensor_ops::build_rope_table(rope_, mc26::ROPE_THETA);
     layers_.reserve(mc26::NUM_LAYERS);
     for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader_, i);
 }
@@ -91,7 +93,7 @@ void PhiTinyMoEModel::forward(const std::vector<std::vector<int>>& input_ids,
                                  cudaMemcpyHostToDevice), "upload last token positions");
     check_cuda_error(cudaMemcpy(device_positions.data(), positions.data(), batch * sizeof(int),
                                  cudaMemcpyHostToDevice), "upload KV cache positions");
-    DeviceTensor hidden({rows, mc26::HIDDEN_SIZE});
+    DeviceTensor hidden({rows, mc26::HIDDEN_SIZE}, false);
     const auto blocks = static_cast<unsigned int>(
         std::min<std::size_t>((hidden.size() - 1) / 256 + 1, 65535));
     embedding_kernel<<<blocks, 256>>>(ids.data(), embeddings_.data(), hidden.data(), rows,
@@ -102,10 +104,10 @@ void PhiTinyMoEModel::forward(const std::vector<std::vector<int>>& input_ids,
         layers_[i].forward(hidden, next, sequence_length, cache[i], device_positions.data());
         hidden = std::move(next);
     }
-    DeviceTensor normed(hidden.shape());
+    DeviceTensor normed(hidden.shape(), false);
     tensor_ops::layer_norm(hidden, final_norm_weight_, final_norm_bias_, mc26::NORM_EPS,
                            normed);
-    DeviceTensor last({batch, mc26::HIDDEN_SIZE}), device_logits;
+    DeviceTensor last({batch, mc26::HIDDEN_SIZE}, false), device_logits;
     const auto last_blocks = static_cast<unsigned int>((last.size() - 1) / 256 + 1);
     last_rows_kernel<<<last_blocks, 256>>>(normed.data(), device_last_rows.data(), last.data(),
                                           batch, mc26::HIDDEN_SIZE);
@@ -160,8 +162,9 @@ void PhiTinyMoEModel::decode_batch(
     std::vector<KVCache> cache;
     cache.reserve(layers_.size());
     for (std::size_t i = 0; i < layers_.size(); ++i)
-        cache.push_back({DeviceTensor({batch * capacity, mc26::NUM_KV_HEADS * mc26::HEAD_DIM}),
-                         DeviceTensor({batch * capacity, mc26::NUM_KV_HEADS * mc26::HEAD_DIM})});
+        cache.push_back({DeviceTensor({batch * capacity, mc26::NUM_KV_HEADS * mc26::HEAD_DIM}, false),
+                         DeviceTensor({batch * capacity, mc26::NUM_KV_HEADS * mc26::HEAD_DIM}, false),
+                         rope_.data()});
     logits = Tensor({batch, max_new_tokens, mc26::VOCAB_SIZE});
     generated_ids.assign(batch, {});
 
