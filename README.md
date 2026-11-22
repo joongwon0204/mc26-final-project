@@ -392,6 +392,48 @@ OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=
   --format csv --output . --force-overwrite true obj/batch32-profile/batch32.nsys-rep
 ```
 
+### Prefill·decode 단계별 분리 집계
+
+위와 동일한 3회 Nsight 원시 추적을 NVTX 범위와 CUDA launch correlation ID로 분리 재집계했다. 별도 GPU 실행으로 재측정한 값이 아니다. 대상은 GPU 1장·배치 32·입력 32토큰(첫 토큰 cache hit)·출력 8토큰이다. Prefill이 첫 출력 토큰을 만들고, 나머지 7토큰은 incremental decode 7회가 만든다.
+
+첫 토큰의 CPU greedy/output 범위가 끝나는 지점을 단계 경계로 삼았다. Prefill 단계 경과 시간에는 초기 KV·출력 할당, prefix 복원, prefill forward, 첫 토큰 선택·저장이 포함된다. Decode 단계에는 나머지 7회 forward·선택·저장과 마지막 정리가 포함된다. 두 단계의 경과 시간 합은 `decode_batch` 전체 CPU wall과 일치한다. 온라인 큐 대기와 모델 로딩은 포함하지 않는다.
+
+| 단계 | Forward 횟수 | 단계 경과(ms) | Forward 함수 경과(ms) | GPU 커널 합계(ms) |
+|---|---:|---:|---:|---:|
+| prefill | 1 | 440.879 | 430.368 | 429.234 |
+| decode | 7 | 396.650 | 387.481 | 379.174 |
+
+전체 단계 경과 시간은 837.529ms다. Decode 1회 평균은 단계 경과 56.664ms, forward 경과 55.354ms, GPU 커널 54.168ms였다. Prefill GPU 합계 429.234ms에는 forward 밖에서 실행한 prefix 복원 0.063ms도 포함한다. 위의 forward만 집계한 429.171ms와 이만큼 차이 난다.
+
+아래 GPU 구간들은 서로 중복되지 않으며, 각 열의 합계가 해당 단계 GPU 커널 합계다. Attention에는 QKV·O projection·RoPE·순수 Attention이, MoE에는 router·expert 행렬곱·packing·activation·combine이 포함된다.
+
+| GPU 구간 | Prefill 1회(ms) | Decode 7회 합계(ms) |
+|---|---:|---:|
+| Attention | 227.840 | 114.712 |
+| MoE | 192.601 | 248.135 |
+| LM Head | 1.555 | 10.779 |
+| LayerNorm | 3.419 | 4.420 |
+| Residual add | 3.715 | 1.091 |
+| embedding_kernel | 0.038 | 0.019 |
+| last_rows_kernel | 0.004 | 0.016 |
+| restore_prefix_kernel | 0.063 | 0.000 |
+
+위 Attention·MoE에 포함된 행렬곱을 더 나누면 다음과 같다. 이 표를 위 표와 더하면 중복된다.
+
+| 행렬곱 | Prefill 1회(ms) | Decode 7회 합계(ms) |
+|---|---:|---:|
+| QKV | 131.665 | 69.491 |
+| O projection | 85.191 | 35.373 |
+| Router | 32.846 | 11.582 |
+| MoE W1 | 53.775 | 74.833 |
+| MoE W3 | 53.788 | 75.576 |
+| MoE W2 | 45.092 | 82.165 |
+| LM Head | 1.555 | 10.779 |
+
+순수 Attention 커널은 prefill 10.053ms·decode 합계 9.175ms, QKV RoPE/cache 커널은 0.931ms·0.675ms였다. CPU greedy/output은 prefill 1.024ms·decode 합계 8.761ms다. Prefill은 Attention projection, decode는 MoE expert 행렬곱의 비중이 크다.
+
+재현: `python3 tests/profile_phase_summary.py`. SQLite 원시 데이터는 읽기 전용으로 열고, 모든 커널이 정확히 한 단계에 배정됐는지와 함수별 호출 수, 단계·하위 구간 합계를 검증한다. 결과는 `obj/batch32-profile/phase_summary.csv`, `phase_categories.csv`, `phase_matmuls.csv`, `phase_kernels.csv`, `phase_functions.csv`에 저장한다.
+
 ## 과제 제약
 
 - x86 intrinsics, Pthread, OpenMP, MPI, CUDA 사용 가능. cuBLAS·cuDNN 등 외부 연산 라이브러리는 사용 불가.
