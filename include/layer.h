@@ -35,11 +35,17 @@ private:
     std::vector<PhiMLP> experts_;
 };
 
+// Per-layer FP32 K/V, each [batch * capacity, kv_heads * head_dim].
+struct KVCache {
+    DeviceTensor key, value;
+};
+
 class PhiAttention {
 public:
     PhiAttention(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const DeviceTensor& x, DeviceTensor& y,
-                 std::size_t sequence_length = 0) const;
+                 std::size_t sequence_length, KVCache& cache,
+                 const int* positions) const;
 private:
     Linear q_proj_, k_proj_, v_proj_, o_proj_;
 };
@@ -48,7 +54,8 @@ class PhiDecoderLayer {
 public:
     PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const DeviceTensor& x, DeviceTensor& y,
-                 std::size_t sequence_length = 0) const;
+                 std::size_t sequence_length, KVCache& cache,
+                 const int* positions) const;
 private:
     DeviceTensor input_norm_weight_, input_norm_bias_;
     DeviceTensor post_norm_weight_, post_norm_bias_;
@@ -57,12 +64,19 @@ private:
 };
 
 namespace layer_ops {
-// Rows are [batch*sequence_length,...]. A zero length means one sequence.
+// Q rows: batch * sequence_length; K/V rows: batch * cache_capacity.
+// Zero lengths use the query length. Optional GPU positions[batch] are offsets;
+// each must be nonnegative and position + sequence_length <= cache_capacity.
 void grouped_query_attention(const DeviceTensor& q, const DeviceTensor& k,
                              const DeviceTensor& v, DeviceTensor& out,
                              std::size_t q_heads, std::size_t kv_heads,
                              std::size_t head_dim, std::size_t sliding_window,
-                             std::size_t sequence_length = 0);
+                             std::size_t sequence_length = 0,
+                             std::size_t cache_capacity = 0,
+                             const int* positions = nullptr);
+// Append K/V at GPU positions[batch]; same bounds as attention above.
+void cache_kv(const DeviceTensor& k, const DeviceTensor& v, KVCache& cache,
+              std::size_t sequence_length, const int* positions);
 // Buffers: counts[NUM_EXPERTS], assignments[NUM_EXPERTS*S], on the current GPU.
 void route_tokens(const DeviceTensor& scores, int* counts, int* assignments);
 // Token indices must be distinct within one expert and in range.

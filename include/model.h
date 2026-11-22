@@ -12,7 +12,9 @@ public:
     void generate_decode(std::size_t max_new_tokens) const;
 
 private:
-    void forward(const std::vector<std::vector<int>>& input_ids, Tensor& logits) const;
+    void forward(const std::vector<std::vector<int>>& input_ids,
+                 const std::vector<int>& positions, std::vector<KVCache>& cache,
+                 Tensor& logits) const;
 
     void decode_batch(const std::vector<std::vector<int>>& input_ids,
                       std::size_t max_new_tokens,

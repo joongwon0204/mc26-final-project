@@ -226,6 +226,27 @@ void test_rope() {
     tensor_ops::apply_rope(dpq, dpk, batch * length, qh, kh, d, 10000.0f, 0, length);
     compare("rope-batch-q", dpq, packed_q, 3.0e-6, 3.0e-6);
     compare("rope-batch-k", dpk, packed_k, 3.0e-6, 3.0e-6);
+
+    // Each cached request continues at its own absolute position.
+    const std::array<int, batch> positions{3, 11, 27};
+    DeviceIntBuffer device_positions(batch);
+    check_cuda_error(cudaMemcpy(device_positions.data(), positions.data(), sizeof(positions),
+                                 cudaMemcpyHostToDevice), "upload RoPE positions");
+    packed_q = values({batch * length, qh * d}, 127);
+    packed_k = values({batch * length, kh * d}, 131);
+    dpq = upload(packed_q); dpk = upload(packed_k);
+    for (std::size_t b = 0; b < batch; ++b) {
+        const auto start = static_cast<std::size_t>(positions[b]);
+        Tensor sq({start + length, qh * d}), sk({start + length, kh * d});
+        std::copy_n(packed_q.data() + b * length * qh * d, length * qh * d, sq.data() + start * qh * d);
+        std::copy_n(packed_k.data() + b * length * kh * d, length * kh * d, sk.data() + start * kh * d);
+        tensor_ops::apply_rope(sq, sk, start + length, qh, kh, d, 10000.0f);
+        std::copy_n(sq.data() + start * qh * d, length * qh * d, packed_q.data() + b * length * qh * d);
+        std::copy_n(sk.data() + start * kh * d, length * kh * d, packed_k.data() + b * length * kh * d);
+    }
+    tensor_ops::apply_rope(dpq, dpk, batch * length, qh, kh, d, 10000.0f, 0, length, device_positions.data());
+    compare("rope-cache-q", dpq, packed_q, 3.0e-6, 3.0e-6);
+    compare("rope-cache-k", dpk, packed_k, 3.0e-6, 3.0e-6);
 }
 
 void test_composed_mlp() {

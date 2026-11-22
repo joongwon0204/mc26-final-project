@@ -425,7 +425,7 @@ __global__ void rope_kernel(float* q, float* k, std::size_t q_pairs,
                              std::size_t total_pairs, std::size_t q_heads,
                              std::size_t kv_heads, std::size_t head_dim,
                              float theta, std::size_t position_offset,
-                             std::size_t sequence_length) {
+                             std::size_t sequence_length, const int* positions) {
     const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     const std::size_t half = head_dim / 2;
@@ -435,8 +435,10 @@ __global__ void rope_kernel(float* q, float* k, std::size_t q_pairs,
         const std::size_t pair = query ? i : i - q_pairs;
         const std::size_t j = pair % half;
         const std::size_t head = pair / half;
+        const std::size_t row = head / (query ? q_heads : kv_heads);
         const std::size_t position = position_offset +
-            (head / (query ? q_heads : kv_heads)) % sequence_length;
+            (positions ? static_cast<std::size_t>(positions[row / sequence_length]) : 0) +
+            row % sequence_length;
         const std::size_t index = head * head_dim + j;
         const float exponent = __fdiv_rn(-2.0f * static_cast<float>(j), static_cast<float>(head_dim));
         const float inv = static_cast<float>(pow(static_cast<double>(theta),
@@ -535,7 +537,8 @@ void layer_norm(const DeviceTensor& x, const DeviceTensor& weight, const DeviceT
 
 void apply_rope(DeviceTensor& q, DeviceTensor& k, std::size_t seq_len,
                 std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
-                float theta, std::size_t position_offset, std::size_t sequence_length) {
+                float theta, std::size_t position_offset, std::size_t sequence_length,
+                const int* positions) {
     const auto maximum = std::numeric_limits<std::size_t>::max();
     if (sequence_length == 0) sequence_length = seq_len;
     if (head_dim == 0 || head_dim % 2 != 0 || q_heads == 0 || kv_heads == 0 ||
@@ -555,7 +558,7 @@ void apply_rope(DeviceTensor& q, DeviceTensor& k, std::size_t seq_len,
     const auto q_pairs = q.size() / 2;
     const auto pairs = q_pairs + k.size() / 2;
     rope_kernel<<<ops_blocks(pairs), OPS_THREADS>>>(q.data(), k.data(), q_pairs, pairs,
-        q_heads, kv_heads, head_dim, theta, position_offset, sequence_length);
+        q_heads, kv_heads, head_dim, theta, position_offset, sequence_length, positions);
     check_cuda_error(cudaGetLastError(), "GPU apply_rope kernel");
 }
 

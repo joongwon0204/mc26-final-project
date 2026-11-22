@@ -54,9 +54,15 @@ PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file)
 }
 
 void PhiTinyMoEModel::forward(const std::vector<std::vector<int>>& input_ids,
+                             const std::vector<int>& positions, std::vector<KVCache>& cache,
                              Tensor& logits) const {
-    if (input_ids.empty()) throw std::invalid_argument("empty input");
+    if (input_ids.empty() || positions.size() != input_ids.size() ||
+        cache.size() != layers_.size() || cache.front().key.ndim() != 2)
+        throw std::invalid_argument("invalid input or KV cache");
     const auto batch = input_ids.size();
+    if (cache.front().key.size(0) % batch != 0)
+        throw std::invalid_argument("KV cache batch mismatch");
+    const auto capacity = cache.front().key.size(0) / batch;
     std::size_t sequence_length = 0;
     for (const auto& row : input_ids) {
         if (row.empty() || row.size() > mc26::MAX_POSITION_EMBEDDINGS)
@@ -66,6 +72,10 @@ void PhiTinyMoEModel::forward(const std::vector<std::vector<int>>& input_ids,
             if (token < 0 || static_cast<std::size_t>(token) >= mc26::VOCAB_SIZE)
                 throw std::invalid_argument("token out of vocabulary");
     }
+    for (const int position : positions)
+        if (position < 0 || sequence_length > capacity ||
+            static_cast<std::size_t>(position) > capacity - sequence_length)
+            throw std::invalid_argument("sequence exceeds KV cache capacity");
     const auto rows = batch * sequence_length;
     // Right padding cannot affect valid tokens because attention is causal.
     std::vector<int> padded_ids(rows, 0), last_rows(batch);
@@ -74,20 +84,22 @@ void PhiTinyMoEModel::forward(const std::vector<std::vector<int>>& input_ids,
         last_rows[b] = static_cast<int>(b * sequence_length + input_ids[b].size() - 1);
     }
     check_cuda_error(cudaSetDevice(device_), "select model GPU");
-    DeviceIntBuffer ids(rows), device_last_rows(batch);
+    DeviceIntBuffer ids(rows), device_last_rows(batch), device_positions(batch);
     check_cuda_error(cudaMemcpy(ids.data(), padded_ids.data(), rows * sizeof(int),
                                  cudaMemcpyHostToDevice), "upload token IDs");
     check_cuda_error(cudaMemcpy(device_last_rows.data(), last_rows.data(), batch * sizeof(int),
                                  cudaMemcpyHostToDevice), "upload last token positions");
+    check_cuda_error(cudaMemcpy(device_positions.data(), positions.data(), batch * sizeof(int),
+                                 cudaMemcpyHostToDevice), "upload KV cache positions");
     DeviceTensor hidden({rows, mc26::HIDDEN_SIZE});
     const auto blocks = static_cast<unsigned int>(
         std::min<std::size_t>((hidden.size() - 1) / 256 + 1, 65535));
     embedding_kernel<<<blocks, 256>>>(ids.data(), embeddings_.data(), hidden.data(), rows,
                                       mc26::HIDDEN_SIZE);
     check_cuda_error(cudaGetLastError(), "GPU embedding kernel");
-    for (const auto& layer : layers_) {
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
         DeviceTensor next;
-        layer.forward(hidden, next, sequence_length);
+        layers_[i].forward(hidden, next, sequence_length, cache[i], device_positions.data());
         hidden = std::move(next);
     }
     DeviceTensor normed(hidden.shape());
@@ -132,31 +144,50 @@ void PhiTinyMoEModel::decode_batch(
     Tensor& logits,
     std::vector<std::vector<int>>& generated_ids) const {
     const std::size_t batch = input_ids.size();
+    if (batch == 0 || max_new_tokens == 0)
+        throw std::invalid_argument("empty batch or zero decode length");
+    std::size_t prompt_length = 0;
+    for (const auto& row : input_ids) {
+        if (row.empty() || row.size() > mc26::MAX_POSITION_EMBEDDINGS)
+            throw std::invalid_argument("invalid prompt length");
+        prompt_length = std::max(prompt_length, row.size());
+    }
+    if (max_new_tokens - 1 > mc26::MAX_POSITION_EMBEDDINGS - prompt_length)
+        throw std::invalid_argument("decode exceeds model context length");
+    // Prefill predicts the first token, so only the next max_new_tokens-1 enter K/V.
+    const auto capacity = prompt_length + max_new_tokens - 1;
+    check_cuda_error(cudaSetDevice(device_), "select model GPU");
+    std::vector<KVCache> cache;
+    cache.reserve(layers_.size());
+    for (std::size_t i = 0; i < layers_.size(); ++i)
+        cache.push_back({DeviceTensor({batch * capacity, mc26::NUM_KV_HEADS * mc26::HEAD_DIM}),
+                         DeviceTensor({batch * capacity, mc26::NUM_KV_HEADS * mc26::HEAD_DIM})});
     logits = Tensor({batch, max_new_tokens, mc26::VOCAB_SIZE});
     generated_ids.assign(batch, {});
 
-    auto prefixes = input_ids;
+    auto inputs = input_ids;
+    std::vector<int> positions(batch, 0);
     for (std::size_t step = 0; step < max_new_tokens; ++step) {
-        std::vector<std::size_t> active;
-        std::vector<std::vector<int>> inputs;
+        Tensor step_logits;
+        forward(inputs, positions, cache, step_logits);
+        // Keep fixed cache slots for this batch, including requests that reached EOS.
+        inputs.assign(batch, std::vector<int>(1, mc26::EOS_TOKEN_ID));
+        bool any_active = false;
         for (std::size_t b = 0; b < batch; ++b) {
+            positions[b] = static_cast<int>(input_ids[b].size() + step);
             if (!generated_ids[b].empty() && generated_ids[b].back() == mc26::EOS_TOKEN_ID)
                 continue;
-            active.push_back(b);
-            inputs.push_back(prefixes[b]);
-        }
-        if (active.empty()) break;
-        Tensor step_logits;
-        forward(inputs, step_logits);
-        for (std::size_t row = 0; row < active.size(); ++row) {
-            const auto b = active[row];
-            const float* scores = step_logits.data() + row * mc26::VOCAB_SIZE;
+            const float* scores = step_logits.data() + b * mc26::VOCAB_SIZE;
             const int next_token = static_cast<int>(
                 std::max_element(scores, scores + mc26::VOCAB_SIZE) - scores);
             std::copy_n(scores, mc26::VOCAB_SIZE,
                         logits.data() + (b * max_new_tokens + step) * mc26::VOCAB_SIZE);
             generated_ids[b].push_back(next_token);
-            if (next_token != mc26::EOS_TOKEN_ID) prefixes[b].push_back(next_token);
+            if (next_token != mc26::EOS_TOKEN_ID) {
+                inputs[b][0] = next_token;
+                any_active = true;
+            }
         }
+        if (!any_active) break;
     }
 }

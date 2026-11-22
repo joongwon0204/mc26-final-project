@@ -103,6 +103,70 @@ void test_attention() {
     compare(out.to_host(), expected);
 }
 
+void test_kv_cache() {
+    constexpr std::size_t batch = 3, length = 7, capacity = 10, qh = 4, kh = 2, dim = 6;
+    constexpr std::size_t qw = qh * dim, kw = kh * dim, window = 3;
+    KVCache cache{DeviceTensor({batch * capacity, kw}), DeviceTensor({batch * capacity, kw})};
+    DeviceIntBuffer device_positions(batch);
+    std::array<int, batch> positions{};
+    auto upload_positions = [&] {
+        check_cuda_error(cudaMemcpy(device_positions.data(), positions.data(), sizeof(positions),
+                                     cudaMemcpyHostToDevice), "upload test KV positions");
+    };
+    const Tensor q = values({batch * length, qw}, 47);
+    const Tensor k = values({batch * length, kw}, 59), v = values(k.shape(), 61);
+    Tensor expected_k(cache.key.shape()), expected_v(cache.value.shape());
+    Tensor expected(q.shape());
+    for (std::size_t b = 0; b < batch; ++b) {
+        Tensor sq({length, qw}), sk({length, kw}), sv(sk.shape());
+        std::copy_n(q.data() + b * sq.size(), sq.size(), sq.data());
+        std::copy_n(k.data() + b * sk.size(), sk.size(), sk.data());
+        std::copy_n(v.data() + b * sv.size(), sv.size(), sv.data());
+        std::copy_n(sk.data(), sk.size(), expected_k.data() + b * capacity * kw);
+        std::copy_n(sv.data(), sv.size(), expected_v.data() + b * capacity * kw);
+        const auto output = reference_attention(sq, sk, sv, qh, kh, dim, window);
+        std::copy_n(output.data(), output.size(), expected.data() + b * output.size());
+    }
+    upload_positions();
+    auto dq = upload(q), dk = upload(k), dv = upload(v);
+    layer_ops::cache_kv(dk, dv, cache, length, device_positions.data());
+    DeviceTensor prefill(q.shape());
+    layer_ops::grouped_query_attention(dq, cache.key, cache.value, prefill,
+        qh, kh, dim, window, length, capacity, device_positions.data());
+    compare(prefill.to_host(), expected);
+    compare(cache.key.to_host(), expected_k, 0);
+    compare(cache.value.to_host(), expected_v, 0);
+
+    // Different prompt lengths: overwrite padding and append through the last slot.
+    positions = {3, 5, 7};
+    for (int step = 0; step < 3; ++step) {
+        const Tensor next_q = values({batch, qw}, 67 + step);
+        const Tensor next_k = values({batch, kw}, 71 + step), next_v = values(next_k.shape(), 73 + step);
+        Tensor next_expected(next_q.shape());
+        for (std::size_t b = 0; b < batch; ++b) {
+            const auto position = static_cast<std::size_t>(positions[b]);
+            std::copy_n(next_k.data() + b * kw, kw, expected_k.data() + (b * capacity + position) * kw);
+            std::copy_n(next_v.data() + b * kw, kw, expected_v.data() + (b * capacity + position) * kw);
+            Tensor sq({position + 1, qw}), sk({position + 1, kw}), sv(sk.shape());
+            std::copy_n(next_q.data() + b * qw, qw, sq.data() + position * qw);
+            std::copy_n(expected_k.data() + b * capacity * kw, sk.size(), sk.data());
+            std::copy_n(expected_v.data() + b * capacity * kw, sv.size(), sv.data());
+            const auto output = reference_attention(sq, sk, sv, qh, kh, dim, window);
+            std::copy_n(output.data() + position * qw, qw, next_expected.data() + b * qw);
+        }
+        upload_positions();
+        auto nq = upload(next_q), nk = upload(next_k), nv = upload(next_v);
+        layer_ops::cache_kv(nk, nv, cache, 1, device_positions.data());
+        DeviceTensor out(next_q.shape());
+        layer_ops::grouped_query_attention(nq, cache.key, cache.value, out,
+            qh, kh, dim, window, 1, capacity, device_positions.data());
+        compare(out.to_host(), next_expected);
+        compare(cache.key.to_host(), expected_k, 0);
+        compare(cache.value.to_host(), expected_v, 0);
+        for (auto& position : positions) ++position;
+    }
+}
+
 std::array<int, 2> reference_route(const float* logits) {
     std::array<float, mc26::NUM_EXPERTS> scores{};
     for (std::size_t e = 0; e < mc26::NUM_EXPERTS; ++e) {
@@ -189,9 +253,10 @@ int main() {
     try {
         check_cuda_error(cudaSetDevice(0), "select test GPU");
         test_attention();
+        test_kv_cache();
         test_routing_and_expert_packing();
         check_cuda_error(cudaDeviceSynchronize(), "finish layer tests");
-        std::cout << "GPU layer_ops tests passed (attention, routing, gather, combine)\n";
+        std::cout << "GPU layer_ops tests passed (attention, KV cache, routing, gather, combine)\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "GPU layer_ops test failed: " << error.what() << '\n';
