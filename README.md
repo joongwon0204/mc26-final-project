@@ -31,6 +31,12 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 
 과제 서버의 CUDA, MPI, Slurm 환경에서 실행한다.
 
+### Slurm 테스트 운영 원칙
+
+공유 클러스터 공지에 따라 대기 중인 잡을 포함해 본 프로젝트의 Slurm 잡은 한 번에 1개만 제출한다. 제출 전 `squeue --user=mc25`로 확인하고, 기존 배정이 있으면 재사용하거나 해당 잡이 끝난 뒤 다음 잡을 제출한다. 독립 테스트도 여러 Slurm 잡으로 동시에 제출하지 않고 한 배정 안에서 순차 실행한다.
+
+2026년 11월 25일부터 mc 파티션 제한이 2분으로 돌아가므로 지금부터 모든 실행 예시와 `run.sh`도 `--time=00:02:00`을 사용한다. 2분을 넘는 검증은 나누어 순차 제출하고, 필요한 GPU·CPU·메모리만 요청한다. 이미 통과한 동일 코드의 검증은 새 변경이나 미해결 문제가 있을 때만 반복한다.
+
 ```bash
 make
 
@@ -69,10 +75,10 @@ Prefill에서 32개 레이어의 K/V를 GPU에 저장하고 첫 출력 토큰을
 make
 /usr/local/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xcompiler=-fopenmp \
   -Iinclude tests/layer_ops_test.cu obj/tensor.o obj/layer.o obj/model_loader.o -o obj/layer_ops_test
-srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 --time=00:05:00 \
+srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 --time=00:02:00 \
   /usr/local/cuda/bin/compute-sanitizer --tool memcheck --leak-check full \
   --error-exitcode 1 ./obj/layer_ops_test
-srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 --time=00:05:00 \
+srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 --time=00:02:00 \
   /usr/local/cuda/bin/compute-sanitizer --tool racecheck \
   --error-exitcode 1 ./obj/layer_ops_test
 NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 64 -v -o obj/gpu-validation-64.bin
@@ -113,7 +119,7 @@ mpicxx -std=c++17 -O3 -Wall -Wextra -fopenmp -pthread \
   -L/usr/local/cuda/lib64 -Wl,-rpath,/usr/local/cuda/lib64 -lcudart -o obj/batch_latency_test
 OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=n \
   srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=2 --gres=gpu:1 \
-  --mem=4G --time=00:05:00 mpirun --bind-to none --np 1 \
+  --mem=4G --time=00:02:00 mpirun --bind-to none --np 1 \
   --mca pml ucx --mca osc ucx --mca btl self \
   ./obj/batch_latency_test obj/batch_latency_optimized.csv
 ```
@@ -163,7 +169,7 @@ Nsight의 배치 1 추론 구간에서 커널 호출은 `10,587회 → 4,384회`
 make
 /usr/local/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xcompiler=-fopenmp \
   -Iinclude tests/device_tensor_test.cu obj/tensor.o -o obj/device_tensor_test
-srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:2 --time=00:03:00 \
+srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:2 --time=00:02:00 \
   ./obj/device_tensor_test
 ```
 
@@ -187,10 +193,10 @@ make
 /usr/local/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xcompiler=-fopenmp \
   -Iinclude tests/device_ops_test.cu obj/tensor.o -o obj/device_ops_test
 OMP_NUM_THREADS=4 srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 \
-  --gres=gpu:2 --time=00:03:00 /usr/local/cuda/bin/compute-sanitizer \
+  --gres=gpu:2 --time=00:02:00 /usr/local/cuda/bin/compute-sanitizer \
   --tool memcheck --leak-check full --error-exitcode 1 ./obj/device_ops_test
 OMP_NUM_THREADS=4 srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 \
-  --gres=gpu:2 --time=00:03:00 /usr/local/cuda/bin/compute-sanitizer \
+  --gres=gpu:2 --time=00:02:00 /usr/local/cuda/bin/compute-sanitizer \
   --tool racecheck --error-exitcode 1 ./obj/device_ops_test --small-matmul
 ```
 
