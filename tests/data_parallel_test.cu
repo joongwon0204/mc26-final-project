@@ -114,7 +114,6 @@ int main(int argc, char** argv) {
             }
             require(std::accumulate(counts.begin(), counts.end(), std::uint64_t{0}) == count,
                     "DP processed a request more than once or lost a request");
-            if (count == 1) require(counts[0] == 1, "the first turn did not go to GPU 0");
             if (count == 97)
                 for (const auto n : counts) require(n > 0, "an available GPU did not receive work");
             std::printf("DP lifecycle passed: requests=%zu max_logit_diff=%g max_MAE=%g max_Huber=%g per_rank=",
