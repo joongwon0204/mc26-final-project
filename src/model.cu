@@ -3,7 +3,11 @@
 #include "online_env.h"
 #include <mpi.h>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <iterator>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -30,7 +34,7 @@ std::vector<std::vector<int>> receive_rows(int source, int tag) {
     if (count <= 0) throw std::runtime_error("empty DP message");
     std::vector<int> packed(count);
     MPI_Recv(packed.data(), count, MPI_INT, source, tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-    if (packed[0] < 0 || packed[0] > 8) throw std::runtime_error("invalid DP batch size");
+    if (packed[0] < 0 || packed[0] > count - 1) throw std::runtime_error("invalid DP batch size");
     std::vector<std::vector<int>> rows(packed[0]);
     std::size_t offset = 1;
     for (auto& row : rows) {
@@ -191,24 +195,45 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
         }
     }
 
-    // One outstanding batch per GPU. Only these rank-0 threads use the online API.
+    struct Batch {
+        std::vector<std::vector<int>> inputs;
+        std::vector<std::size_t> ids;
+    };
+    std::vector<Batch> jobs(ranks);
+    std::vector<bool> busy(ranks, false);
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool stopping = false;
+
+    // One outstanding batch per GPU; only the dispatcher dequeues requests.
     auto serve = [&](int worker) {
         try {
-            std::vector<std::vector<int>> inputs, generated;
-            std::vector<std::size_t> ids;
-            std::vector<int> priorities;
-            while (online_dequeue_requests(inputs, ids, priorities, 8)) {
+            for (;;) {
+                Batch batch;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    changed.wait(lock, [&] { return stopping || !jobs[worker].inputs.empty(); });
+                    if (jobs[worker].inputs.empty()) break;
+                    batch = std::move(jobs[worker]);
+                    jobs[worker] = {};
+                }
                 Tensor logits;
+                std::vector<std::vector<int>> generated;
                 if (worker == 0) {
-                    decode_batch(inputs, max_new_tokens, logits, generated);
+                    decode_batch(batch.inputs, max_new_tokens, logits, generated);
                 } else {
-                    send_rows(inputs, worker, input_tag);
+                    send_rows(batch.inputs, worker, input_tag);
                     generated = receive_rows(worker, tokens_tag);
-                    logits = Tensor({inputs.size(), max_new_tokens, mc26::VOCAB_SIZE});
+                    logits = Tensor({batch.inputs.size(), max_new_tokens, mc26::VOCAB_SIZE});
                     MPI_Recv(logits.data(), static_cast<int>(logits.size()), MPI_FLOAT,
                              worker, logits_tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
                 }
-                online_submit_output(ids, std::move(logits), std::move(generated));
+                online_submit_output(batch.ids, std::move(logits), std::move(generated));
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    busy[worker] = false;
+                }
+                changed.notify_all();
             }
             if (worker != 0) send_rows({}, worker, input_tag);
         } catch (const std::exception& error) {
@@ -217,10 +242,56 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
         }
     };
     std::vector<std::thread> workers;
-    workers.reserve(ranks - 1);
-    for (int worker = 1; worker < ranks; ++worker) workers.emplace_back(serve, worker);
-    serve(0);
+    workers.reserve(ranks);
+    for (int worker = 0; worker < ranks; ++worker) workers.emplace_back(serve, worker);
+
+    int next = 0;
+    std::size_t batches = 0, requests = 0, max_batch = 0, busy_skips = 0;
+    for (;;) {
+        int worker = next;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            changed.wait(lock, [&] { return std::find(busy.begin(), busy.end(), false) != busy.end(); });
+            while (busy[worker]) {
+                worker = (worker + 1) % ranks;
+                ++busy_skips;
+            }
+        }
+        Batch batch;
+        std::vector<int> priorities;
+        if (!online_dequeue_requests(batch.inputs, batch.ids, priorities,
+                                      std::max<std::size_t>(1, online_pending_requests()))) break;
+
+        // Nobody else dequeues: everything arriving during this turn belongs here.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+        std::this_thread::sleep_until(deadline);
+        const auto pending = online_pending_requests();
+        if (pending != 0) {
+            Batch extra;
+            online_dequeue_requests(extra.inputs, extra.ids, priorities, pending);
+            batch.inputs.insert(batch.inputs.end(), std::make_move_iterator(extra.inputs.begin()),
+                                 std::make_move_iterator(extra.inputs.end()));
+            batch.ids.insert(batch.ids.end(), extra.ids.begin(), extra.ids.end());
+        }
+        ++batches;
+        requests += batch.inputs.size();
+        max_batch = std::max(max_batch, batch.inputs.size());
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            jobs[worker] = std::move(batch);
+            busy[worker] = true;
+        }
+        changed.notify_all();
+        next = (worker + 1) % ranks;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        stopping = true;
+    }
+    changed.notify_all();
     for (auto& worker : workers) worker.join();
+    std::printf("DP batches: window_ms=10 batches=%zu requests=%zu max_batch=%zu busy_skips=%zu\n",
+                batches, requests, max_batch, busy_skips);
 }
 
 void PhiTinyMoEModel::decode_batch(

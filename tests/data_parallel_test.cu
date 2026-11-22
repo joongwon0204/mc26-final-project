@@ -88,18 +88,37 @@ int main(int argc, char** argv) {
             for (const auto& row : generated)
                 require(row == reference_ids[0], "DP generated tokens changed");
             float max_diff = 0;
-            for (std::size_t i = 0; i < logits.size(); ++i) {
-                const float expected = reference[i % reference.size()];
-                const float diff = std::fabs(logits[i] - expected);
-                require(std::isfinite(logits[i]) && diff <= 1.0e-4f * (1.0f + std::fabs(expected)),
-                        "DP logits differ from single-GPU reference");
-                max_diff = std::max(max_diff, diff);
+            double max_mae = 0, max_huber = 0;
+            // Match main.cpp's vector criteria; batch shapes change FP32 reductions.
+            for (std::size_t row = 0; row < count * mc26::MAX_DECODE_TOKENS; ++row) {
+                double mae = 0, huber = 0;
+                for (std::size_t v = 0; v < mc26::VOCAB_SIZE; ++v) {
+                    const auto i = row * mc26::VOCAB_SIZE + v;
+                    const float expected = reference[i % reference.size()];
+                    require(std::isfinite(logits[i]) && std::isfinite(expected), "non-finite DP logits");
+                    const float diff = std::fabs(logits[i] - expected);
+                    max_diff = std::max(max_diff, diff);
+                    const double normalized = diff / (1.0 + std::fabs(expected));
+                    mae += normalized;
+                    huber += normalized <= 0.01 ? 0.5 * normalized * normalized : 0.01 * (normalized - 0.005);
+                }
+                mae /= mc26::VOCAB_SIZE;
+                huber /= mc26::VOCAB_SIZE;
+                max_mae = std::max(max_mae, mae);
+                max_huber = std::max(max_huber, huber);
+                const bool prefill = row % mc26::MAX_DECODE_TOKENS == 0;
+                if (mae > (prefill ? 0.02 : 0.075) || huber > (prefill ? 0.0001 : 0.00075))
+                    std::fprintf(stderr, "DP vector mismatch: row=%zu MAE=%g Huber=%g\n", row, mae, huber);
+                require(mae <= (prefill ? 0.02 : 0.075) && huber <= (prefill ? 0.0001 : 0.00075),
+                        "DP logits fail assignment vector criteria against single-GPU reference");
             }
             require(std::accumulate(counts.begin(), counts.end(), std::uint64_t{0}) == count,
                     "DP processed a request more than once or lost a request");
+            if (count == 1) require(counts[0] == 1, "the first turn did not go to GPU 0");
             if (count == 97)
                 for (const auto n : counts) require(n > 0, "an available GPU did not receive work");
-            std::printf("DP lifecycle passed: requests=%zu max_logit_diff=%g per_rank=", count, max_diff);
+            std::printf("DP lifecycle passed: requests=%zu max_logit_diff=%g max_MAE=%g max_Huber=%g per_rank=",
+                        count, max_diff, max_mae, max_huber);
             for (const auto n : counts) std::printf(" %llu", static_cast<unsigned long long>(n));
             std::printf("\n");
         }
