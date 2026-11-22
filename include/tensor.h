@@ -50,3 +50,47 @@ void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
                 std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
                 float theta);
 }
+
+// Owns contiguous FP32 memory on the CUDA device selected at construction.
+// data() is a device pointer: access elements in kernels or copy them to Tensor.
+class DeviceTensor {
+public:
+    DeviceTensor() noexcept = default;
+    explicit DeviceTensor(std::vector<std::size_t> shape);
+    ~DeviceTensor() noexcept;
+
+    DeviceTensor(const DeviceTensor&) = delete;
+    DeviceTensor& operator=(const DeviceTensor&) = delete;
+    DeviceTensor(DeviceTensor&& other) noexcept;
+    DeviceTensor& operator=(DeviceTensor&& other) noexcept;
+
+    std::size_t ndim() const { return shape_.size(); }
+    std::size_t size() const { return numel_; }
+    std::size_t size(std::size_t dim) const;
+    const std::vector<std::size_t>& shape() const { return shape_; }
+    int device() const { return device_; } // -1 when no GPU memory is owned.
+
+    float* data() { return data_; }
+    const float* data() const { return data_; }
+
+    void reshape(std::vector<std::size_t> shape);
+
+    // Copies use the default CUDA stream and require matching shapes.
+    void copy_from_host(const Tensor& source);
+    void copy_from_device(const DeviceTensor& source); // Same device only.
+    // Allocates/replaces the CPU destination when its shape or size differs.
+    void copy_to_host(Tensor& destination) const;
+    Tensor to_host() const;
+
+    // Default-stream operations; synchronize before using data in another stream.
+    void fill(float value);
+    void zero();
+
+private:
+    void release() noexcept;
+
+    std::vector<std::size_t> shape_;
+    std::size_t numel_ = 0;
+    float* data_ = nullptr;
+    int device_ = -1;
+};

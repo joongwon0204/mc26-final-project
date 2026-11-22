@@ -1,10 +1,12 @@
 #include "tensor.h"
 #include "config.h"
+#include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 Tensor::Tensor(std::vector<std::size_t> shape) : shape_(std::move(shape)) {
     std::size_t n = 1;
@@ -47,6 +49,175 @@ void Tensor::reshape(std::vector<std::size_t> shape) {
 }
 
 void Tensor::fill(float value) { std::fill(data_.begin(), data_.end(), value); }
+
+namespace {
+
+void check_tensor_cuda(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string(operation) + ": " +
+                                 cudaGetErrorString(status));
+    }
+}
+
+std::size_t device_numel(const std::vector<std::size_t>& shape) {
+    if (std::find(shape.begin(), shape.end(), std::size_t{0}) != shape.end())
+        return 0;
+    std::size_t n = 1;
+    for (const auto dim : shape) {
+        if (n > std::numeric_limits<std::size_t>::max() / dim)
+            throw std::overflow_error("DeviceTensor shape overflows element count");
+        n *= dim;
+    }
+    if (n > std::numeric_limits<std::size_t>::max() / sizeof(float))
+        throw std::overflow_error("DeviceTensor shape overflows byte count");
+    return n;
+}
+
+class TensorDeviceGuard {
+public:
+    explicit TensorDeviceGuard(int device) {
+        check_tensor_cuda(cudaGetDevice(&previous_), "cudaGetDevice");
+        if (previous_ != device) {
+            check_tensor_cuda(cudaSetDevice(device), "cudaSetDevice");
+            restore_ = true;
+        }
+    }
+    ~TensorDeviceGuard() noexcept {
+        if (restore_) (void)cudaSetDevice(previous_);
+    }
+    TensorDeviceGuard(const TensorDeviceGuard&) = delete;
+    TensorDeviceGuard& operator=(const TensorDeviceGuard&) = delete;
+private:
+    int previous_ = -1;
+    bool restore_ = false;
+};
+
+__global__ void fill_device_tensor(float* data, std::size_t count, float value) {
+    const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = start; i < count; i += stride) data[i] = value;
+}
+
+} // namespace
+
+DeviceTensor::DeviceTensor(std::vector<std::size_t> shape)
+    : shape_(std::move(shape)), numel_(device_numel(shape_)) {
+    if (numel_ == 0) return;
+    check_tensor_cuda(cudaGetDevice(&device_), "DeviceTensor cudaGetDevice");
+    check_tensor_cuda(cudaMalloc(reinterpret_cast<void**>(&data_), numel_ * sizeof(float)),
+                      "DeviceTensor cudaMalloc");
+    try {
+        zero();
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+DeviceTensor::~DeviceTensor() noexcept { release(); }
+
+DeviceTensor::DeviceTensor(DeviceTensor&& other) noexcept
+    : shape_(std::move(other.shape_)),
+      numel_(std::exchange(other.numel_, 0)),
+      data_(std::exchange(other.data_, nullptr)),
+      device_(std::exchange(other.device_, -1)) {
+    other.shape_.clear();
+}
+
+DeviceTensor& DeviceTensor::operator=(DeviceTensor&& other) noexcept {
+    if (this != &other) {
+        release();
+        shape_ = std::move(other.shape_);
+        numel_ = std::exchange(other.numel_, 0);
+        data_ = std::exchange(other.data_, nullptr);
+        device_ = std::exchange(other.device_, -1);
+        other.shape_.clear();
+    }
+    return *this;
+}
+
+void DeviceTensor::release() noexcept {
+    if (data_) {
+        int previous = -1;
+        if (cudaGetDevice(&previous) == cudaSuccess) {
+            if (previous == device_ || cudaSetDevice(device_) == cudaSuccess) {
+                (void)cudaFree(data_);
+                if (previous != device_) (void)cudaSetDevice(previous);
+            }
+        }
+    }
+    data_ = nullptr;
+    numel_ = 0;
+    device_ = -1;
+    shape_.clear();
+}
+
+std::size_t DeviceTensor::size(std::size_t dim) const {
+    if (dim >= shape_.size()) throw std::out_of_range("DeviceTensor dimension");
+    return shape_[dim];
+}
+
+void DeviceTensor::reshape(std::vector<std::size_t> shape) {
+    if (device_numel(shape) != numel_)
+        throw std::invalid_argument("DeviceTensor reshape changes tensor size");
+    shape_ = std::move(shape);
+}
+
+void DeviceTensor::copy_from_host(const Tensor& source) {
+    if (source.shape() != shape_ || source.size() != numel_)
+        throw std::invalid_argument("DeviceTensor host copy shape mismatch");
+    if (numel_ == 0) return;
+    TensorDeviceGuard guard(device_);
+    check_tensor_cuda(cudaMemcpy(data_, source.data(), numel_ * sizeof(float),
+                                  cudaMemcpyHostToDevice),
+                      "DeviceTensor copy_from_host");
+}
+
+void DeviceTensor::copy_from_device(const DeviceTensor& source) {
+    if (source.shape_ != shape_ || source.numel_ != numel_)
+        throw std::invalid_argument("DeviceTensor device copy shape mismatch");
+    if (numel_ == 0) return;
+    if (source.device_ != device_)
+        throw std::invalid_argument("DeviceTensor copy requires the same CUDA device");
+    if (this == &source) return;
+    TensorDeviceGuard guard(device_);
+    check_tensor_cuda(cudaMemcpy(data_, source.data_, numel_ * sizeof(float),
+                                  cudaMemcpyDeviceToDevice),
+                      "DeviceTensor copy_from_device");
+}
+
+void DeviceTensor::copy_to_host(Tensor& destination) const {
+    if (destination.shape() != shape_ || destination.size() != numel_) {
+        destination = shape_.empty() && numel_ == 0 ? Tensor() : Tensor(shape_);
+    }
+    if (numel_ == 0) return;
+    TensorDeviceGuard guard(device_);
+    check_tensor_cuda(cudaMemcpy(destination.data(), data_, numel_ * sizeof(float),
+                                  cudaMemcpyDeviceToHost),
+                      "DeviceTensor copy_to_host");
+}
+
+Tensor DeviceTensor::to_host() const {
+    Tensor result;
+    copy_to_host(result);
+    return result;
+}
+
+void DeviceTensor::fill(float value) {
+    if (numel_ == 0) return;
+    TensorDeviceGuard guard(device_);
+    constexpr unsigned int threads = 256;
+    const auto blocks = static_cast<unsigned int>(
+        std::min<std::size_t>((numel_ - 1) / threads + 1, 65535));
+    fill_device_tensor<<<blocks, threads>>>(data_, numel_, value);
+    check_tensor_cuda(cudaGetLastError(), "DeviceTensor fill kernel");
+}
+
+void DeviceTensor::zero() {
+    if (numel_ == 0) return;
+    TensorDeviceGuard guard(device_);
+    check_tensor_cuda(cudaMemset(data_, 0, numel_ * sizeof(float)), "DeviceTensor zero");
+}
 
 namespace tensor_ops {
 

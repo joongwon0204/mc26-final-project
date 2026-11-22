@@ -5,6 +5,7 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 ## 현재 상태
 
 - 제공된 CPU 뼈대 코드. 추론은 MPI rank 0에서 수행하며 일부 연산에 OpenMP를 사용한다.
+- `DeviceTensor`는 CUDA 메모리 소유권, CPU↔GPU/동일 GPU 내 복사, reshape, fill/zero를 지원한다.
 - GPU 추론, KV cache, 실제 배치 연산, MPI 요청 분배는 아직 구현하지 않았다.
 - FP32 가중치 약 14GiB, 입력 길이 6~32토큰, 최대 생성 길이 8토큰.
 
@@ -37,6 +38,24 @@ NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 1 -v
 `run.sh`의 현재 기본값은 1노드·GPU 1장·MPI rank 1개다. 8DP 구현 후 최종 실행 설정을 갱신한다.
 
 모델·입력·정답 데이터는 `/mc/project-data/`에서 읽으며 Git에 포함하지 않는다. 빌드 결과와 Python 가상환경, 프로파일링 바이너리도 제외한다.
+
+## DeviceTensor
+
+기존 `Tensor`는 CPU 데이터와 채점 결과용으로 유지한다. `DeviceTensor(shape)`는 현재 선택된 CUDA GPU에 FP32 메모리를 확보하고 0으로 초기화한다. `data()`는 GPU 포인터이므로 CPU에서 역참조하지 않는다.
+
+`copy_from_host()`와 `copy_from_device()`는 shape가 같은 텐서 사이에서 복사하며, GPU 간 복사는 지원하지 않는다. `copy_to_host()`는 필요하면 CPU 목적지를 재할당한다. `to_host()`는 복사한 CPU `Tensor`를 반환한다. 복사 생성/대입은 금지하고 이동으로 소유권을 전달한다.
+
+연산은 할당된 GPU의 기본 CUDA stream을 사용하고 호출자가 선택한 GPU를 복원한다. `fill/zero`와 GPU 내부 복사는 GPU 작업 완료 전에 반환할 수 있으므로, 다른 stream에서 사용할 때는 명시적으로 동기화한다.
+
+```bash
+make
+/usr/local/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xcompiler=-fopenmp \
+  -Iinclude tests/device_tensor_test.cu obj/tensor.o -o obj/device_tensor_test
+srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:2 --time=00:03:00 \
+  ./obj/device_tensor_test
+```
+
+테스트는 실제 GPU 포인터, 업로드/다운로드와 커널 접근, 독립적인 GPU 복사, 이동·해제, 잘못된 shape, GPU 선택 복원을 검사한다. GPU가 하나만 보이면 두 GPU 사이의 소유권 검사는 건너뛴다.
 
 ## 과제 제약
 
