@@ -11,7 +11,7 @@
 namespace {
 
 constexpr int input_tag = 100, tokens_tag = 101, logits_tag = 102;
-constexpr int max_batch_size = 16;
+constexpr int max_batch_size = 32;
 
 // Host-buffer messages: row count, then each row's length and token IDs.
 void send_rows(const std::vector<std::vector<int>>& rows, int destination, int tag) {
