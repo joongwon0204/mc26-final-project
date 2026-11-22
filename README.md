@@ -321,6 +321,77 @@ OMP_NUM_THREADS=4 srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 \
 
 기본 테스트는 실제 모델 차원의 행렬곱을 모든 출력 원소의 독립 double 누적으로 검사하고, 32/64 타일 경계와 grouped expert의 빈 그룹·불균일 크기, bias 결합·RoPE 테이블, 제자리 연산, 빈 텐서와 잘못된 입력, RoPE 시작 위치, MLP→residual→LayerNorm 연속 실행, 다른 GPU의 잘못된 인자와 GPU 선택 복원을 검사한다. Racecheck에서는 큰 행렬곱을 제외하고 같은 커널의 타일 경계와 공유 메모리 동기화를 검사한다.
 
+## 배치 32 Nsight Systems 프로파일
+
+RTX 3090 1장·MPI rank 1개·고정 배치 32·입력 32토큰·출력 8토큰을 측정했다. 실제 제공 입력 중 길이 32인 38개에서 파일 순서대로 앞 32개를 사용했다. 워밍업 1회 후 3회 측정했으며 모두 생성 토큰 정답 검사를 통과했다. 모델 로딩·워밍업·온라인 큐 대기·검증 시간은 제외한다. 요청 간 첫 토큰 cache가 채워져 prefill에서 실제 계산하는 길이는 31토큰이고, 그 뒤 1토큰 decode를 7번 실행한다. 8DP 온라인 전체 실행의 MPI·큐·다중 GPU 경합을 측정한 결과는 아니다.
+
+프로파일러 없는 E2E는 평균 **835.111ms**(830.616~840.088ms), NVTX·Nsight 추적 중 E2E는 **837.544ms**였다. 아래는 3회 추적 합계를 3으로 나눈 배치 1회 기준이다. GPU 커널 합계는 **808.407ms**, 호출 수는 **4,416회**였다. CUDA event completion tracing 기본값이 켜져 있었고, 이 추적의 오버헤드는 위 E2E 비교에 포함된다.
+
+프로파일용 `tests/profile_batch.py`는 기존 소스의 복사본을 `obj/batch32-profile/`에 만들고 함수 본문에 NVTX 범위만 추가한다. 실제 `src/`·`include/` 및 기본 바이너리는 수정하지 않는다. NVTX 범위로 함수가 enqueue한 커널을 귀속시켰으며, GPU 시간을 재려고 함수마다 동기화하지 않았다.
+
+| GPU 커널 | 호출/배치 | GPU 합계(ms/배치) | 평균(µs/호출) | 커널 시간 비중 |
+|---|---:|---:|---:|---:|
+| `matmul_tensor_kernel<` | 160 | 369.511 | 2309.444 | 45.71% |
+| `grouped_small_kernel` | 672 | 232.574 | 346.093 | 28.77% |
+| `matmul_tensor_kernel<` | 456 | 117.198 | 257.013 | 14.50% |
+| `router_scores_kernel` | 256 | 44.428 | 173.547 | 5.50% |
+| `attention_kernel` | 256 | 19.227 | 75.107 | 2.38% |
+| `layer_norm_kernel` | 520 | 7.839 | 15.074 | 0.97% |
+| `add_kernel` | 512 | 4.806 | 9.386 | 0.59% |
+| `gather_grouped_kernel` | 256 | 3.374 | 13.181 | 0.42% |
+| `silu_mul_kernel` | 256 | 3.020 | 11.795 | 0.37% |
+| `combine_grouped_kernel` | 256 | 2.761 | 10.787 | 0.34% |
+| `qkv_rope_cache_kernel` | 256 | 1.606 | 6.272 | 0.20% |
+| `expert_offsets_kernel` | 256 | 1.108 | 4.329 | 0.14% |
+| `route_kernel` | 256 | 0.815 | 3.184 | 0.10% |
+| `restore_prefix_kernel` | 32 | 0.063 | 1.967 | 0.01% |
+| `embedding_kernel` | 8 | 0.057 | 7.096 | 0.01% |
+| `last_rows_kernel` | 8 | 0.020 | 2.489 | 0.00% |
+
+행렬곱 세 종류의 합계가 GPU 커널 시간의 약 89.0%다. Prefill은 주로 64 타일 Tensor Core 커널을 사용하고, decode의 MoE는 `grouped_small_kernel`을 사용한다. 순수 Attention 커널의 비중은 2.38%다. `PhiAttention::forward` 전체에는 QKV·출력 projection도 포함되므로 아래 함수 시간과 순수 Attention 커널 시간을 구분한다.
+
+| 함수·범위 | 호출/배치 | CPU wall 합계(ms/배치) | 포함 GPU 커널 합계(ms/배치) |
+|---|---:|---:|---:|
+| `model.decode_batch` | 1 | 837.529 | 808.407 |
+| `DeviceTensor::copy_to_host` | 8 | 768.413 | 0.000 |
+| `model.forward/prefill` | 1 | 430.368 | 429.171 |
+| `model.forward/decode` | 7 | 387.481 | 379.174 |
+| `PhiDecoderLayer::forward` | 256 | 47.338 | 795.812 |
+| `PhiMoE::forward` | 256 | 25.710 | 440.736 |
+| `PhiAttention::forward` | 256 | 11.074 | 342.552 |
+| `DeviceTensor::release` | 5040 | 9.875 | 0.000 |
+| `CPU greedy/output` | 8 | 9.784 | 0.000 |
+| `ops::grouped_matmul` | 768 | 4.641 | 385.229 |
+| `ops::layer_norm` | 520 | 3.318 | 7.839 |
+| `ops::add_inplace` | 512 | 3.311 | 4.806 |
+| `ops::matmul_transposed` | 520 | 3.179 | 334.054 |
+| `ops::route_tokens` | 256 | 2.815 | 0.815 |
+| `Linear::forward` | 264 | 2.527 | 132.898 |
+| `ops::silu_mul_inplace` | 256 | 1.529 | 3.020 |
+| `ops::grouped_query_attention` | 256 | 1.527 | 19.227 |
+| `ops::router_scores` | 256 | 1.463 | 44.428 |
+
+함수 시간은 자식 함수를 포함하므로 서로 더하면 중복된다. CPU wall은 호출 스레드의 경과 시간이며 CPU 사용 시간만 의미하지 않는다. 비동기 함수는 커널을 enqueue하고 먼저 반환할 수 있다. Prefill GPU 커널은 429.171ms, decode 7회 합계는 379.174ms(회당 약 54.168ms)였다. CPU greedy argmax·출력 저장 범위는 8회 합계 9.784ms였다.
+
+`DeviceTensor::copy_to_host`의 CPU wall 합계는 768.413ms지만 GPU에서 실제 D2H 복사한 시간은 **2.858ms**이고, 호출 8회·총 31.3125MiB다. CUDA API `cudaMemcpy` CPU 시간 합계 약 766.503ms 대부분은 앞선 GPU 작업 완료 대기다. API 시간이 길다는 이유만으로 복사 대역폭이 병목이라고 해석하지 않는다. H2D GPU 복사는 0.011ms, GPU memset은 0.249ms였다.
+
+현재 타이밍 자료가 가리키는 우선 조사 대상은 prefill Tensor Core 행렬곱과 decode MoE grouped 행렬곱이다. Nsight Compute로 대표 커널의 하드웨어 카운터도 시도했지만 공유 `/tmp/nsight-compute-lock` 파일 쓰기 권한 오류(`InterprocessLockFailed`)로 수집하지 못했다. 따라서 SM·메모리 처리율로 compute-bound/memory-bound 여부까지 판정한 결과는 아니다.
+
+원시 결과: `obj/batch32-profile/batch32.nsys-rep`(Nsight Systems GUI), `batch32.sqlite`, 커널별 `kernels.csv`, 함수별 `functions.csv`, `batch32_cuda_api_sum.csv`, `batch32_cuda_gpu_mem_time_sum.csv`와 나머지 NVTX CSV를 같은 디렉터리에 저장했다. 빌드·프로파일 결과는 Git에 포함하지 않는다.
+
+```bash
+python3 tests/profile_batch.py
+OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=n \
+  srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 --gres=gpu:1 --mem=8G \
+  mpirun --bind-to none --np 1 --mca pml ucx --mca osc ucx --mca btl self \
+  /usr/local/cuda/bin/nsys profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none \
+  --capture-range=cudaProfilerApi --capture-range-end=stop --force-overwrite=true \
+  --output=obj/batch32-profile/batch32 \
+  ./obj/batch32-profile/batch_profile obj/batch32-profile/traced.csv 32 3 profile
+/usr/local/cuda/bin/nsys stats --report cuda_gpu_kern_sum,cuda_api_sum,cuda_gpu_mem_time_sum,nvtx_pushpop_sum,nvtx_gpu_proj_sum,nvtx_kern_sum \
+  --format csv --output . --force-overwrite true obj/batch32-profile/batch32.nsys-rep
+```
+
 ## 과제 제약
 
 - x86 intrinsics, Pthread, OpenMP, MPI, CUDA 사용 가능. cuBLAS·cuDNN 등 외부 연산 라이브러리는 사용 불가.
