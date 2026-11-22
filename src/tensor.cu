@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -301,3 +302,281 @@ void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
     }
 }
 }
+
+namespace {
+
+constexpr unsigned int OPS_THREADS = 256;
+constexpr unsigned int MATMUL_TILE = 16;
+
+unsigned int ops_blocks(std::size_t count) {
+    return static_cast<unsigned int>(
+        std::min<std::size_t>((count - 1) / OPS_THREADS + 1, 65535));
+}
+
+int ops_device(std::initializer_list<const DeviceTensor*> tensors) {
+    int device = -1;
+    for (const auto* tensor : tensors) {
+        if (tensor->size() == 0) continue;
+        if (device >= 0 && tensor->device() != device)
+            throw std::invalid_argument("GPU tensor_ops require operands on the same device");
+        device = tensor->device();
+    }
+    return device;
+}
+
+// One warp computes one output of the single-row (decode/GEMV) case.
+__global__ void matvec_transposed_kernel(const float* a, const float* b, float* c,
+                                         std::size_t n, std::size_t k) {
+    const unsigned int lane = threadIdx.x % 32;
+    const unsigned int warp = threadIdx.x / 32;
+    constexpr unsigned int warps = OPS_THREADS / 32;
+    const std::size_t start = static_cast<std::size_t>(blockIdx.x) * warps + warp;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * warps;
+    for (std::size_t col = start; col < n; col += stride) {
+        float sum = 0.0f;
+        for (std::size_t p = lane; p < k; p += 32)
+            sum = fmaf(a[p], b[col * k + p], sum);
+        for (int delta = 16; delta > 0; delta /= 2)
+            sum += __shfl_down_sync(0xffffffffu, sum, delta);
+        if (lane == 0) c[col] = sum;
+    }
+}
+
+__global__ void matmul_transposed_kernel(const float* a, const float* b, float* c,
+                                         std::size_t m, std::size_t n, std::size_t k,
+                                         std::size_t column_tiles, std::size_t tiles) {
+    __shared__ float a_tile[MATMUL_TILE][MATMUL_TILE];
+    // Padding avoids bank conflicts when reading B's transposed tile.
+    __shared__ float b_tile[MATMUL_TILE][MATMUL_TILE + 1];
+    const unsigned int tx = threadIdx.x;
+    const unsigned int ty = threadIdx.y;
+    for (std::size_t tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+        const std::size_t row = (tile / column_tiles) * MATMUL_TILE + ty;
+        const std::size_t column_base = (tile % column_tiles) * MATMUL_TILE;
+        const std::size_t col = column_base + tx;
+        float sum = 0.0f;
+        for (std::size_t p = 0; p < k; p += MATMUL_TILE) {
+            a_tile[ty][tx] = row < m && p + tx < k ? a[row * k + p + tx] : 0.0f;
+            b_tile[ty][tx] = column_base + ty < n && p + tx < k
+                                ? b[(column_base + ty) * k + p + tx] : 0.0f;
+            __syncthreads();
+            #pragma unroll
+            for (unsigned int j = 0; j < MATMUL_TILE; ++j)
+                sum = fmaf(a_tile[ty][j], b_tile[tx][j], sum);
+            __syncthreads();
+        }
+        if (row < m && col < n) c[row * n + col] = sum;
+    }
+}
+
+__global__ void add_kernel(float* a, const float* b, std::size_t count) {
+    const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = start; i < count; i += stride) a[i] += b[i];
+}
+
+__global__ void add_bias_kernel(float* a, const float* bias,
+                                 std::size_t count, std::size_t width) {
+    const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = start; i < count; i += stride) a[i] += bias[i % width];
+}
+
+__global__ void mul_kernel(const float* a, const float* b, float* c, std::size_t count) {
+    const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = start; i < count; i += stride) c[i] = a[i] * b[i];
+}
+
+__global__ void silu_kernel(const float* x, float* y, std::size_t count) {
+    const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = start; i < count; i += stride) {
+        const float value = x[i];
+        // Match the CPU reference's double exp followed by a float conversion.
+        const float exponential = static_cast<float>(exp(static_cast<double>(-value)));
+        y[i] = value / (1.0f + exponential);
+    }
+}
+
+__global__ void layer_norm_kernel(const float* x, const float* weight, const float* bias,
+                                   float* y, std::size_t rows, std::size_t width, float eps) {
+    __shared__ float reduction[OPS_THREADS];
+    __shared__ float mean;
+    __shared__ float inv_std;
+    const unsigned int tid = threadIdx.x;
+    for (std::size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const std::size_t base = row * width;
+        float sum = 0.0f;
+        for (std::size_t j = tid; j < width; j += blockDim.x) sum += x[base + j];
+        reduction[tid] = sum;
+        __syncthreads();
+        for (unsigned int stride = OPS_THREADS / 2; stride > 0; stride /= 2) {
+            if (tid < stride) reduction[tid] += reduction[tid + stride];
+            __syncthreads();
+        }
+        if (tid == 0) mean = reduction[0] / static_cast<float>(width);
+        __syncthreads();
+
+        float variance = 0.0f;
+        for (std::size_t j = tid; j < width; j += blockDim.x) {
+            const float diff = x[base + j] - mean;
+            variance += diff * diff;
+        }
+        reduction[tid] = variance;
+        __syncthreads();
+        for (unsigned int stride = OPS_THREADS / 2; stride > 0; stride /= 2) {
+            if (tid < stride) reduction[tid] += reduction[tid + stride];
+            __syncthreads();
+        }
+        if (tid == 0)
+            inv_std = 1.0f / sqrtf(reduction[0] / static_cast<float>(width) + eps);
+        __syncthreads();
+        // All reads for the reductions finish before any in-place output write.
+        for (std::size_t j = tid; j < width; j += blockDim.x)
+            y[base + j] = (x[base + j] - mean) * inv_std * weight[j] + bias[j];
+        __syncthreads();
+    }
+}
+
+__global__ void rope_kernel(float* q, float* k, std::size_t q_pairs,
+                             std::size_t total_pairs, std::size_t q_heads,
+                             std::size_t kv_heads, std::size_t head_dim,
+                             float theta, std::size_t position_offset) {
+    const std::size_t start = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const std::size_t half = head_dim / 2;
+    for (std::size_t i = start; i < total_pairs; i += stride) {
+        const bool query = i < q_pairs;
+        float* values = query ? q : k;
+        const std::size_t pair = query ? i : i - q_pairs;
+        const std::size_t j = pair % half;
+        const std::size_t head = pair / half;
+        const std::size_t position = position_offset + head / (query ? q_heads : kv_heads);
+        const std::size_t index = head * head_dim + j;
+        const float inv = powf(theta, -2.0f * static_cast<float>(j) /
+                                         static_cast<float>(head_dim));
+        const float angle = static_cast<float>(position) * inv;
+        float sine, cosine;
+        sincosf(angle, &sine, &cosine);
+        const float x0 = values[index];
+        const float x1 = values[index + half];
+        values[index] = x0 * cosine - x1 * sine;
+        values[index + half] = x1 * cosine + x0 * sine;
+    }
+}
+
+} // namespace
+
+namespace tensor_ops {
+
+void matmul_transposed(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c) {
+    if (a.ndim() != 2 || b.ndim() != 2 || c.ndim() != 2 ||
+        a.size(1) != b.size(1) || c.size(0) != a.size(0) || c.size(1) != b.size(0))
+        throw std::invalid_argument("GPU matmul_transposed shape mismatch");
+    const int device = ops_device({&a, &b, &c});
+    if (c.size() == 0) return;
+    if (c.data() == a.data() || c.data() == b.data())
+        throw std::invalid_argument("GPU matmul_transposed output must not alias an input");
+    const auto m = a.size(0), n = b.size(0), k = a.size(1);
+    if (k == 0) {
+        c.zero();
+        return;
+    }
+    TensorDeviceGuard guard(device);
+    if (m == 1) {
+        constexpr unsigned int warps = OPS_THREADS / 32;
+        const auto blocks = static_cast<unsigned int>(
+            std::min<std::size_t>((n - 1) / warps + 1, 65535));
+        matvec_transposed_kernel<<<blocks, OPS_THREADS>>>(a.data(), b.data(), c.data(), n, k);
+    } else {
+        const auto column_tiles = (n - 1) / MATMUL_TILE + 1;
+        const auto tiles = ((m - 1) / MATMUL_TILE + 1) * column_tiles;
+        const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(tiles, 65535));
+        matmul_transposed_kernel<<<blocks, dim3(MATMUL_TILE, MATMUL_TILE)>>>(
+            a.data(), b.data(), c.data(), m, n, k, column_tiles, tiles);
+    }
+    check_tensor_cuda(cudaGetLastError(), "GPU matmul_transposed kernel");
+}
+
+void add_inplace(DeviceTensor& a, const DeviceTensor& b) {
+    if (a.size() != b.size()) throw std::invalid_argument("GPU add shape mismatch");
+    const int device = ops_device({&a, &b});
+    if (a.size() == 0) return;
+    TensorDeviceGuard guard(device);
+    add_kernel<<<ops_blocks(a.size()), OPS_THREADS>>>(a.data(), b.data(), a.size());
+    check_tensor_cuda(cudaGetLastError(), "GPU add kernel");
+}
+
+void add_bias_inplace(DeviceTensor& a, const DeviceTensor& bias) {
+    if (a.ndim() == 0 || bias.ndim() != 1 || a.size(a.ndim() - 1) != bias.size())
+        throw std::invalid_argument("GPU add_bias shape mismatch");
+    const int device = ops_device({&a, &bias});
+    if (a.size() == 0) return;
+    TensorDeviceGuard guard(device);
+    add_bias_kernel<<<ops_blocks(a.size()), OPS_THREADS>>>(
+        a.data(), bias.data(), a.size(), bias.size());
+    check_tensor_cuda(cudaGetLastError(), "GPU add_bias kernel");
+}
+
+void mul(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c) {
+    if (a.size() != b.size() || a.size() != c.size())
+        throw std::invalid_argument("GPU mul shape mismatch");
+    const int device = ops_device({&a, &b, &c});
+    if (c.size() == 0) return;
+    TensorDeviceGuard guard(device);
+    mul_kernel<<<ops_blocks(c.size()), OPS_THREADS>>>(a.data(), b.data(), c.data(), c.size());
+    check_tensor_cuda(cudaGetLastError(), "GPU mul kernel");
+}
+
+void silu(const DeviceTensor& x, DeviceTensor& y) {
+    if (x.size() != y.size()) throw std::invalid_argument("GPU silu shape mismatch");
+    const int device = ops_device({&x, &y});
+    if (y.size() == 0) return;
+    TensorDeviceGuard guard(device);
+    silu_kernel<<<ops_blocks(y.size()), OPS_THREADS>>>(x.data(), y.data(), y.size());
+    check_tensor_cuda(cudaGetLastError(), "GPU silu kernel");
+}
+
+void layer_norm(const DeviceTensor& x, const DeviceTensor& weight, const DeviceTensor& bias,
+                float eps, DeviceTensor& y) {
+    if (x.ndim() == 0 || weight.ndim() != 1 || bias.ndim() != 1 ||
+        weight.size() != x.size(x.ndim() - 1) || bias.size() != weight.size() ||
+        y.size() != x.size() || !std::isfinite(eps) || eps <= 0.0f)
+        throw std::invalid_argument("GPU layer_norm shape or epsilon mismatch");
+    const int device = ops_device({&x, &weight, &bias, &y});
+    if (x.size() == 0) return;
+    TensorDeviceGuard guard(device);
+    const auto width = weight.size();
+    const auto rows = x.size() / width;
+    const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(rows, 65535));
+    layer_norm_kernel<<<blocks, OPS_THREADS>>>(
+        x.data(), weight.data(), bias.data(), y.data(), rows, width, eps);
+    check_tensor_cuda(cudaGetLastError(), "GPU layer_norm kernel");
+}
+
+void apply_rope(DeviceTensor& q, DeviceTensor& k, std::size_t seq_len,
+                std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
+                float theta, std::size_t position_offset) {
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    if (head_dim == 0 || head_dim % 2 != 0 || q_heads == 0 || kv_heads == 0 ||
+        q_heads > maximum / head_dim || kv_heads > maximum / head_dim ||
+        !std::isfinite(theta) || theta <= 0.0f ||
+        (seq_len > 0 && position_offset > maximum - (seq_len - 1)))
+        throw std::invalid_argument("GPU apply_rope invalid dimensions, theta or position");
+    if (q.ndim() != 2 || k.ndim() != 2 || q.size(0) != seq_len || k.size(0) != seq_len ||
+        q.size(1) != q_heads * head_dim || k.size(1) != kv_heads * head_dim)
+        throw std::invalid_argument("GPU apply_rope shape mismatch");
+    const int device = ops_device({&q, &k});
+    if (q.size() == 0) return;
+    if (q.data() == k.data())
+        throw std::invalid_argument("GPU apply_rope q and k must not alias");
+    TensorDeviceGuard guard(device);
+    const auto q_pairs = q.size() / 2;
+    const auto pairs = q_pairs + k.size() / 2;
+    rope_kernel<<<ops_blocks(pairs), OPS_THREADS>>>(q.data(), k.data(), q_pairs, pairs,
+        q_heads, kv_heads, head_dim, theta, position_offset);
+    check_tensor_cuda(cudaGetLastError(), "GPU apply_rope kernel");
+}
+
+} // namespace tensor_ops

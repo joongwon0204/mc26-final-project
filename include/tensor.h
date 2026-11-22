@@ -94,3 +94,20 @@ private:
     float* data_ = nullptr;
     int device_ = -1;
 };
+
+namespace tensor_ops {
+// GPU overloads: preallocate outputs and keep all nonempty operands on one GPU.
+// Work is queued on that GPU's default stream; the caller's device is restored.
+// mul/silu/layer_norm allow output to alias input. Matmul does not.
+void matmul_transposed(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c);
+void add_inplace(DeviceTensor& a, const DeviceTensor& b);
+void add_bias_inplace(DeviceTensor& a, const DeviceTensor& bias);
+void mul(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c);
+void silu(const DeviceTensor& x, DeviceTensor& y);
+void layer_norm(const DeviceTensor& x, const DeviceTensor& weight, const DeviceTensor& bias,
+                float eps, DeviceTensor& y);
+// q/k: [seq_len, heads * head_dim]. position_offset supports incremental decoding.
+void apply_rope(DeviceTensor& q, DeviceTensor& k, std::size_t seq_len,
+                std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
+                float theta, std::size_t position_offset = 0);
+}
