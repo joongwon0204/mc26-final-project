@@ -17,6 +17,13 @@ public:
                       Tensor& logits,
                       std::vector<std::vector<int>>& generated_ids) const;
 
+    struct PrefixCacheStats {
+        std::size_t entries, requests, hits, reused_tokens;
+    };
+    PrefixCacheStats prefix_cache_stats() const {
+        return {prefix_cache_.empty() ? 0u : 1u, prefix_requests_, prefix_hits_, prefix_hits_};
+    }
+
 private:
     void forward(const std::vector<std::vector<int>>& input_ids,
                  const std::vector<int>& positions, std::vector<KVCache>& cache,
@@ -29,4 +36,7 @@ private:
     DeviceTensor final_norm_weight_, final_norm_bias_;
     Linear lm_head_;
     std::vector<PhiDecoderLayer> layers_;
+    mutable std::vector<KVCache> prefix_cache_;
+    mutable int prefix_token_ = -1;
+    mutable std::size_t prefix_requests_ = 0, prefix_hits_ = 0;
 };

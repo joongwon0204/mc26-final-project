@@ -7,7 +7,7 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 - MPI rank 0이 대기 중인 요청을 최대 8개씩 받아 단일 GPU에서 FP32 배치 추론을 수행한다.
 - `DeviceTensor`는 CUDA 메모리 소유권, CPU↔GPU/동일 GPU 내 복사, reshape, fill/zero를 지원한다.
 - GPU Embedding·Attention·MoE를 연결하고 보정 Tensor Core 행렬곱·grouped MoE·연산 결합·CUDA 메모리 풀을 적용했다. 가중치·KV cache는 FP32로 유지한다.
-- 기본 배칭과 FP32 KV cache를 구현했다. Prefix cache, MPI 요청 분배, 부하·priority 기반 배치 정책은 아직 구현하지 않았다.
+- 기본 배칭·FP32 KV cache·요청 간 prefix cache를 구현했다. MPI 요청 분배와 부하·priority 기반 배치 정책은 아직 구현하지 않았다.
 - FP32 가중치 약 14GiB, 입력 길이 6~32토큰, 최대 생성 길이 8토큰.
 
 ## 구현 목표
@@ -18,7 +18,7 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 - [x] 최대 8개 요청을 함께 계산하는 기본 배칭 구현
 - [x] 레이어별 KV cache 및 1토큰 incremental decode 구현
 - [x] 단일 GPU 행렬곱·MoE·메모리 관리·Attention 최적화
-- [ ] 요청 간 prefix cache 구현
+- [x] 요청 간 prefix cache 구현
 - [ ] 2노드 × 4 GPU에 모델을 복제하는 8-way data parallel inference 구현
 - [ ] 중앙 대기열과 GPU별 배치 실행 및 결과 회수 구현
 - [ ] 요청량·버스트·priority에 따른 배치 크기와 출발 조건 조정
@@ -67,7 +67,7 @@ MoE는 router 점수만 CPU 기준 FP32 누적 순서로 계산하고 기존 반
 
 Prefill에서 32개 레이어의 K/V를 GPU에 저장하고 첫 출력 토큰을 얻는다. 이후에는 이전에 생성한 토큰 하나씩만 Embedding부터 LM Head까지 계산하며, 요청별 절대 위치에 새 K/V를 추가하고 과거 K/V를 재사용한다. 입력 길이가 다른 요청은 각자 실제 입력 길이부터 decode를 이어가므로 짧은 입력의 패딩을 참조하지 않는다. 출력 8개에는 prefill 1회와 1토큰 decode 7회가 필요하다.
 
-배치마다 각 레이어에 K/V 텐서와 공용 RoPE 테이블 포인터를 담은 `KVCache`를 할당하고 배치 종료 시 해제한다. 각 텐서는 `[batch * capacity, 512]` FP32이며 `capacity = 최대 입력 길이 + 출력 한도 - 1`이다. 제공 입력의 최대 길이 32와 출력 한도 8에서는 요청당 최대 39토큰, 모든 레이어의 K/V 합계 4.875MiB를 예약한다. 실행 중인 배치에 새 요청을 추가하지 않는다. EOS 요청은 출력 생성을 중단하되 캐시 슬롯을 고정하려고 해당 행의 계산은 배치가 끝날 때까지 유지한다. 요청 간 prefix 공유는 아직 없다.
+배치마다 각 레이어에 K/V 텐서와 공용 RoPE 테이블 포인터를 담은 `KVCache`를 할당하고 배치 종료 시 해제한다. 각 텐서는 `[batch * capacity, 512]` FP32이며 `capacity = 최대 입력 길이 + 출력 한도 - 1`이다. 제공 입력의 최대 길이 32와 출력 한도 8에서는 요청당 최대 39토큰, 모든 레이어의 K/V 합계 4.875MiB를 예약한다. 실행 중인 배치에 새 요청을 추가하지 않는다. EOS 요청은 출력 생성을 중단하되 캐시 슬롯을 고정하려고 해당 행의 계산은 배치가 끝날 때까지 유지한다. 요청 사이에서는 아래 prefix cache를 통해 앞부분의 K/V를 재사용한다.
 
 별도 Fast/Reference 실행 모드는 없다. 작은 행렬은 warp 내적으로, 큰 행렬은 크기에 따라 32×32 또는 64×64 Tensor Core 타일로 계산한다. FP32 값을 두 TF32 성분으로 나누고 네 교차항을 FP32에 누적해 단순 TF32의 정밀도 손실을 보정한다. 병렬 reduction과 FMA 때문에 이전 기준 구현과 비트 단위로 같지는 않으며 정확도는 제공된 전체 토큰·logits validation으로 판정한다. 실행 코드는 과제에서 수정 가능한 원본 파일에만 두고, 테스트만 `tests/`에 별도로 둔다.
 
@@ -154,6 +154,45 @@ OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=
 기존 seed 42·64개 검증도 `0/64` 불일치로 통과했다. 전체 처리 시간은 KV cache 기준 구현의 `12.385267초 → 3.286883초`, priority 가중 E2E는 `6.144800초 → 1.157228초`였다. DeviceTensor·GPU ops·layer ops는 memcheck 오류·누수 0건, GPU ops·layer ops는 racecheck 오류·경고 0건이었다. GPU 2장 환경의 선택 복원도 통과했고 실제 모델 1-request initcheck는 미초기화 읽기 0건이었다. 행렬곱은 CPU 근사 비교와 모든 출력 원소의 독립 double 누적으로 검증한다.
 
 Nsight의 배치 1 추론 구간에서 커널 호출은 `10,587회 → 4,384회`로 줄었고, MoE 개수의 CPU 복사를 제거해 전체 CUDA memcpy 호출은 `288회 → 32회`로 줄었다. `cudaFree`의 동기 대기를 stream-ordered 메모리 풀로 바꿨다. API 대기 시간과 GPU 커널 시간은 겹치므로 합산하지 않는다.
+
+### 요청 간 첫 토큰 cache
+
+제공 입력 1024개의 첫 토큰은 모두 `32010`이다. 첫 배치의 첫 요청을 정상 prefill하면서 이 토큰의 32개 레이어 K/V를 GPU에 한 번 저장하고 모델 인스턴스 수명 동안 재사용한다. 저장 공간은 단일 항목, FP32 원소 기준 **128KiB**다. Prefix 맵이나 여러 길이·종류의 캐시는 두지 않는다.
+
+이후 요청은 첫 토큰 ID가 저장된 ID와 같으면 K/V를 요청 캐시의 첫 위치에 복사하고 두 번째 토큰부터 prefill한다. 첫 토큰이 다른 요청은 전체 prefill하며 기존 항목을 교체하지 않는다. 캐시 생성을 위한 추가 모델 실행은 없다. 한 토큰짜리 입력은 logits를 얻으려고 해당 query를 그대로 계산한다. 혼합 hit/miss의 padding이 context 한도를 넘으면 해당 배치는 전체 prefill로 처리한다.
+
+`prefix_cache_stats()`는 누적 항목 수(0 또는 1), 조회 요청 수, hit 수와 재사용 토큰 수를 제공한다. 한 번 hit할 때 토큰 하나를 재사용하므로 두 카운터는 같다. `tests/prefix_cache_test.cu`는 cold/warm logits, 두 번째 토큰부터 다른 요청 사이의 재사용, 첫 토큰 불일치 시 캐시 유지, 짧은 입력과 40개 혼합 배치를 검사한다. `--smoke`는 2분 제한 안에서 memcheck·initcheck를 수행할 4토큰·1회 출력 사례만 실행한다.
+
+기능 검사는 `entries=1, requests=46, hits=40, reused_tokens=40`으로 통과했다. Smoke의 CUDA memcheck 오류·누수와 initcheck 미초기화 읽기는 모두 0건이었다. GPU 잡은 하나씩 제출했고, 각 잡 안의 검사도 순차 실행했으며 모든 잡에 2분 제한을 적용했다.
+
+전체 모델 검증은 요청대로 seed **42·43 두 개만** 실행했다. 각 실행에서 모델을 새로 로딩하고 warm-up 없이 1024개 요청을 처리했으며, 최대 dequeue 배치는 8이다. 둘 다 불일치 허용치 5개 이내로 통과했다. 아래 온라인 E2E에는 큐 대기가 포함된다.
+
+| Seed | 불일치/1024 | 전체 처리 시간(초) | Priority 가중 E2E(초) | 패널티 적용 E2E(초) |
+|---:|---:|---:|---:|---:|
+| 42 | 2 | 45.824591 | 22.601999 | 23.054039 |
+| 43 | 2 | 45.637454 | 22.403048 | 22.851109 |
+
+아래는 같은 RTX 3090에서 캐시 적용 전 바이너리(커밋 `9135f43`)와 적용 후를 순차 측정한 결과다. 입력 32토큰·출력 8토큰, 배치별 워밍업 1회 후 3회 평균이며 측정 범위는 위 고정 배치 E2E와 같다. 적용 후 측정은 첫 토큰 cache가 채워진 상태다. 모든 측정에서 생성 토큰이 정답과 같았다. 한 토큰만 생략하므로 개선은 작고, 배치 32의 차이는 실행 간 변동 범위에 있다.
+
+| 배치 | 적용 전 E2E(초) | 첫 토큰 cache E2E(초) |
+|---:|---:|---:|
+| 1 | 0.130173 | 0.128322 |
+| 2 | 0.188971 | 0.182321 |
+| 4 | 0.248978 | 0.247457 |
+| 8 | 0.362355 | 0.360558 |
+| 16 | 0.600790 | 0.598439 |
+| 32 | 0.830799 | 0.831859 |
+| 64 | 1.553217 | 1.525968 |
+| 128 | 2.453254 | 2.417266 |
+
+테스트 바이너리는 다음처럼 기존 object와 링크한다. 실행은 위 Slurm 예시의 마지막 명령을 `./obj/prefix_cache_test`로 바꾸고, sanitizer에는 `--smoke`를 붙인다. 잡 완료를 확인한 뒤 다음 검사를 제출한다.
+
+```bash
+mpicxx -std=c++17 -O3 -Wall -Wextra -fopenmp -pthread \
+  -Iinclude -I/usr/local/cuda/include -x c++ tests/prefix_cache_test.cu -x none \
+  obj/model.o obj/layer.o obj/tensor.o obj/model_loader.o obj/online_env.o \
+  -L/usr/local/cuda/lib64 -Wl,-rpath,/usr/local/cuda/lib64 -lcudart -o obj/prefix_cache_test
+```
 
 ## DeviceTensor
 

@@ -8,6 +8,22 @@
 
 namespace {
 
+// Broadcast one immutable first-token K/V to the matching requests in this batch.
+__global__ void restore_prefix_kernel(const float* source_key, const float* source_value,
+                                      float* key, float* value, const int* positions,
+                                      std::size_t batch, std::size_t capacity) {
+    constexpr auto width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < batch * width;
+         i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const auto row = i / width, column = i % width;
+        if (positions[row] == 0) continue;
+        const auto target = row * capacity * width + column;
+        key[target] = source_key[column];
+        value[target] = source_value[column];
+    }
+}
+
 int select_model_device() {
     int count = 0;
     check_cuda_error(cudaGetDeviceCount(&count), "model cudaGetDeviceCount");
@@ -153,26 +169,78 @@ void PhiTinyMoEModel::decode_batch(
         if (row.empty() || row.size() > mc26::MAX_POSITION_EMBEDDINGS)
             throw std::invalid_argument("invalid prompt length");
         prompt_length = std::max(prompt_length, row.size());
+        for (const int token : row)
+            if (token < 0 || static_cast<std::size_t>(token) >= mc26::VOCAB_SIZE)
+                throw std::invalid_argument("token out of vocabulary");
     }
     if (max_new_tokens - 1 > mc26::MAX_POSITION_EMBEDDINGS - prompt_length)
         throw std::invalid_argument("decode exceeds model context length");
     // Prefill predicts the first token, so only the next max_new_tokens-1 enter K/V.
-    const auto capacity = prompt_length + max_new_tokens - 1;
+    auto capacity = prompt_length + max_new_tokens - 1;
     check_cuda_error(cudaSetDevice(device_), "select model GPU");
+    auto inputs = input_ids;
+    std::vector<int> positions(batch, 0);
+    std::size_t suffix_length = 0;
+    bool reuse = false;
+    for (std::size_t b = 0; b < batch; ++b) {
+        // A one-token prompt still needs its query to produce the first logits.
+        if (!prefix_cache_.empty() && input_ids[b].size() > 1 && input_ids[b][0] == prefix_token_) {
+            positions[b] = 1;
+            inputs[b].erase(inputs[b].begin());
+            reuse = true;
+        }
+        suffix_length = std::max(suffix_length, inputs[b].size());
+    }
+    if (suffix_length + (reuse ? 1 : 0) > mc26::MAX_POSITION_EMBEDDINGS) {
+        // Mixed offsets near the context limit cannot share the padded query shape.
+        inputs = input_ids;
+        std::fill(positions.begin(), positions.end(), 0);
+        reuse = false;
+    } else {
+        capacity = std::max(capacity, suffix_length + (reuse ? 1 : 0));
+    }
+    prefix_requests_ += batch;
+    for (const int length : positions) {
+        if (length > 0) ++prefix_hits_;
+    }
     std::vector<KVCache> cache;
     cache.reserve(layers_.size());
     for (std::size_t i = 0; i < layers_.size(); ++i)
         cache.push_back({DeviceTensor({batch * capacity, mc26::NUM_KV_HEADS * mc26::HEAD_DIM}, false),
                          DeviceTensor({batch * capacity, mc26::NUM_KV_HEADS * mc26::HEAD_DIM}, false),
                          rope_.data()});
+    if (reuse) {
+        DeviceIntBuffer device_positions(batch);
+        check_cuda_error(cudaMemcpy(device_positions.data(), positions.data(), batch * sizeof(int),
+                                     cudaMemcpyHostToDevice), "upload prefix reuse mask");
+        constexpr auto width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
+        const auto blocks = static_cast<unsigned int>(std::min<std::size_t>((batch * width + 255) / 256, 65535));
+        for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
+            restore_prefix_kernel<<<blocks,256>>>(prefix_cache_[layer].key.data(), prefix_cache_[layer].value.data(),
+                cache[layer].key.data(), cache[layer].value.data(), device_positions.data(), batch, capacity);
+            check_cuda_error(cudaGetLastError(), "restore shared prefix KV");
+        }
+    }
     logits = Tensor({batch, max_new_tokens, mc26::VOCAB_SIZE});
     generated_ids.assign(batch, {});
 
-    auto inputs = input_ids;
-    std::vector<int> positions(batch, 0);
     for (std::size_t step = 0; step < max_new_tokens; ++step) {
         Tensor step_logits;
         forward(inputs, positions, cache, step_logits);
+        if (step == 0 && prefix_cache_.empty()) {
+            std::vector<KVCache> saved;
+            saved.reserve(layers_.size());
+            constexpr auto width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
+            for (const auto& layer : cache) {
+                saved.push_back({DeviceTensor({1, width}, false), DeviceTensor({1, width}, false), rope_.data()});
+                check_cuda_error(cudaMemcpyAsync(saved.back().key.data(), layer.key.data(),
+                    width * sizeof(float), cudaMemcpyDeviceToDevice, 0), "save first-token K");
+                check_cuda_error(cudaMemcpyAsync(saved.back().value.data(), layer.value.data(),
+                    width * sizeof(float), cudaMemcpyDeviceToDevice, 0), "save first-token V");
+            }
+            prefix_cache_ = std::move(saved);
+            prefix_token_ = input_ids[0][0];
+        }
         // Keep fixed cache slots for this batch, including requests that reached EOS.
         inputs.assign(batch, std::vector<int>(1, mc26::EOS_TOKEN_ID));
         bool any_active = false;
