@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Profile queue wait and batch service in test copies, with a fixed batch cap of 32."""
+"""Profile queue wait and batch service in test copies, for fixed or dynamic batching."""
 import csv,json,re,statistics,sys
 from pathlib import Path
 from collections import Counter
@@ -88,6 +88,9 @@ def stats(values):
 
 
 def summarize():
+    config_path=OUT/"config.json"
+    config=json.loads(config_path.read_text()) if config_path.exists() else {}
+    cap=config.get("max_batch_size",32)
     requests,batches,summaries=[],[],[]
     for seed in trace.SEEDS:
         log=(OUT/f'seed{seed}.log').read_text()
@@ -100,12 +103,18 @@ def summarize():
                 key=(gpu,int(r['batch']))
                 assert key not in timings
                 timings[key]=dict(batch_size=int(r['batch_size']),model_ms=float(r['model_ms']),cuda_span_ms=float(r['cuda_span_ms']))
-                assert 1 <= timings[key]['batch_size'] <= 32
+                assert 1 <= timings[key]['batch_size'] <= cap
                 assert timings[key]['model_ms'] > 0 and timings[key]['cuda_span_ms'] > 0
         counts=Counter();dispatch={}
         for r in csv.DictReader((OUT/f'seed{seed}.csv').open()):
             gpu=int(r['gpu_rank']);counts[gpu]+=1;key=(gpu,counts[gpu])
             assert timings[key]['batch_size']==int(r['batch_size'])
+            if config.get('dynamic',False):
+                q,limit=int(r['policy_pending']),int(r['policy_limit'])
+                assert limit==max(32,min(cap,(q//64)*32))
+                assert int(r['queue_before'])>=q
+                assert timings[key]['batch_size']==min(limit,int(r['queue_before']))
+                timings[key].update(policy_pending=q,policy_limit=limit)
             dispatch[key]=r
             batches.append(dict(seed=seed,gpu_rank=gpu,batch=counts[gpu],**timings[key],queue_before=int(r['queue_before']),queue_after=int(r['queue_after'])))
         assert set(dispatch)==set(timings)
@@ -143,5 +152,8 @@ def summarize():
 
 
 if __name__=='__main__':
+    if len(sys.argv)>2 and sys.argv[2]=='dynamic':
+        OUT=ROOT/'obj/dynamic-batching64'
+        SAVED=ROOT/'tests/dynamic_batch64_results'
     if sys.argv[1]=='build':trace.build(OUT,instrument)
     else:summarize()

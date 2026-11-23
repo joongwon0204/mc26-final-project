@@ -72,6 +72,20 @@ void dispatch_trace_write() {
 
 std::size_t online_pending_requests()''')
 
+    cap = int(re.search(r"constexpr int max_batch_size = (\d+);", model)[1])
+    dynamic = "const auto batch_limit =" in model
+    (out / "config.json").write_text(json.dumps(dict(max_batch_size=cap, dynamic=dynamic)))
+    if dynamic:
+        model = "void dispatch_trace_set_policy(unsigned long long, unsigned long long);\n" + model
+        model = replace_once(model, "                    if (!online_dequeue_requests",
+                             "                    dispatch_trace_set_policy(pending, batch_limit);\n                    if (!online_dequeue_requests")
+        env = replace_once(env, "    std::size_t batch, remaining;", "    std::size_t batch, remaining, policy_pending, policy_limit;")
+        env = replace_once(env, "thread_local int dispatch_gpu = -1;", "thread_local int dispatch_gpu = -1;\nthread_local std::size_t policy_pending = 0, policy_limit = 0;")
+        env = replace_once(env, "dispatch_gpu, n, pending_.size()}", "dispatch_gpu, n, pending_.size(), policy_pending, policy_limit}")
+        env = replace_once(env, "void dispatch_trace_set_gpu(int gpu)", "void dispatch_trace_set_policy(unsigned long long pending, unsigned long long limit) { policy_pending = pending; policy_limit = limit; }\nvoid dispatch_trace_set_gpu(int gpu)")
+        env = replace_once(env, "queue_before,queue_after\\n", "queue_before,queue_after,policy_pending,policy_limit\\n")
+        env = replace_once(env, "<< event.remaining << '\\n';", "<< event.remaining << ',' << event.policy_pending << ',' << event.policy_limit << '\\n';")
+
     if instrument:
         model, env = instrument(model, env)
 
@@ -100,6 +114,10 @@ def write_csv(path, rows):
 
 
 def summarize():
+    config_path = OUT / "config.json"
+    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    cap = config.get("max_batch_size", 32)
+    dynamic = config.get("dynamic", False)
     all_events, summaries, gpu_summaries = [], [], []
     for seed in SEEDS:
         log = (OUT / f"seed{seed}.log").read_text()
@@ -116,8 +134,12 @@ def summarize():
                 row = {k: float(v) if k == "time_s" else int(v) for k, v in raw.items()}
                 gpu, batch = row["gpu_rank"], row["batch_size"]
                 assert row["event"] == len(events) + 1 and gpu in mapping
-                assert 1 <= batch <= 32 and row["queue_before"] == batch + row["queue_after"]
-                assert batch == min(32, row["queue_before"])
+                assert 1 <= batch <= cap and row["queue_before"] == batch + row["queue_after"]
+                if dynamic:
+                    assert row["policy_limit"] == max(32, min(cap, (row["policy_pending"] // 64) * 32))
+                    assert batch == min(row["policy_limit"], row["queue_before"])
+                else:
+                    assert batch == min(cap, row["queue_before"])
                 assert row["queue_after"] >= 0 and row["time_s"] >= previous_time
                 assigned += batch
                 current_released = assigned + row["queue_after"]
@@ -128,6 +150,8 @@ def summarize():
                 event = dict(seed=seed, event=row["event"], time_s=row["time_s"],
                              gpu_rank=gpu, host=host, local_gpu=device, gpu_batch=gpu_batches[gpu],
                              batch_size=batch, queue_before=row["queue_before"], queue_after=row["queue_after"])
+                if dynamic:
+                    event.update(policy_pending=row["policy_pending"], policy_limit=row["policy_limit"])
                 events.append(event)
         assert assigned == 1024 and events[-1]["queue_after"] == 0 and len(gpu_batches) == 8
         all_events.extend(events)
@@ -136,10 +160,10 @@ def summarize():
             gpu_summaries.append(dict(seed=seed, gpu_rank=gpu, host=mapping[gpu][0], local_gpu=mapping[gpu][1],
                                      batches=len(group), requests=sum(e["batch_size"] for e in group),
                                      mean_batch=statistics.mean(e["batch_size"] for e in group),
-                                     full_batches=sum(e["batch_size"] == 32 for e in group),
+                                     full_batches=sum(e["batch_size"] == cap for e in group),
                                      max_queue_after=max(e["queue_after"] for e in group)))
         summaries.append(dict(seed=seed, batches=len(events), requests=assigned,
-                              mean_batch=1024 / len(events), full_batches=sum(e["batch_size"] == 32 for e in events),
+                              mean_batch=1024 / len(events), full_batches=sum(e["batch_size"] == cap for e in events),
                               max_queue_before=max(e["queue_before"] for e in events),
                               max_queue_after=max(e["queue_after"] for e in events),
                               last_dispatch_s=events[-1]["time_s"],

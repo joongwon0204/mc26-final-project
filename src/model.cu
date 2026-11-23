@@ -4,6 +4,7 @@
 #include <mpi.h>
 #include <algorithm>
 #include <cstdio>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -11,7 +12,7 @@
 namespace {
 
 constexpr int input_tag = 100, tokens_tag = 101, logits_tag = 102;
-constexpr int max_batch_size = 32;
+constexpr int max_batch_size = 64;
 
 // Host-buffer messages: row count, then each row's length and token IDs.
 void send_rows(const std::vector<std::vector<int>>& rows, int destination, int tag) {
@@ -193,12 +194,19 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
     }
 
     // One outstanding batch per GPU. Only these rank-0 threads use the online API.
+    std::mutex dequeue_mutex;
     auto serve = [&](int worker) {
         try {
             std::vector<std::vector<int>> inputs, generated;
             std::vector<std::size_t> ids;
             std::vector<int> priorities;
-            while (online_dequeue_requests(inputs, ids, priorities, max_batch_size)) {
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> lock(dequeue_mutex);
+                    const auto pending = online_pending_requests();
+                    const auto batch_limit = std::clamp<std::size_t>((pending / 64) * 32, 32, max_batch_size);
+                    if (!online_dequeue_requests(inputs, ids, priorities, batch_limit)) break;
+                }
                 Tensor logits;
                 if (worker == 0) {
                     decode_batch(inputs, max_new_tokens, logits, generated);

@@ -55,9 +55,9 @@ NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 1 -v
 
 각 MPI rank가 모델 전체와 독립적인 KV·첫 토큰 cache를 자기 GPU에 보관한다. Rank 0도 GPU 하나에서 추론하므로 8개 rank 모두 계산에 참여한다. 레이어·expert·가중치를 GPU 사이에서 나누거나 중간 결과를 합산하지 않는다.
 
-온라인 큐는 rank 0만 접근한다. Rank 0의 주 스레드는 자기 GPU를 담당하고 다른 rank마다 담당 CPU 스레드를 하나씩 만든다. 각 담당자는 큐에서 최대 32개 요청을 받아 해당 GPU에서 처리하고 결과를 제출한 뒤 다음 배치를 가져온다. GPU당 실행 중인 배치는 하나다.
+온라인 큐는 rank 0만 접근한다. Rank 0의 주 스레드는 자기 GPU를 담당하고 다른 rank마다 담당 CPU 스레드를 하나씩 만든다. 각 담당자는 큐 길이에 따라 최대 32~64개의 요청을 받아 해당 GPU에서 처리하고 결과를 제출한 뒤 다음 배치를 가져온다. GPU당 실행 중인 배치는 하나다.
 
-큐가 비면 첫 요청까지 기다리고, 요청이 있으면 1~32개를 바로 실행한다. 32개를 채우기 위한 대기나 10ms 타이머는 없다. FIFO이며 GPU 배정 순서는 담당 스레드가 깨어나는 순서다. 모든 GPU가 바쁘면 남은 요청은 중앙 큐에서 기다린다. 배치 상한은 `src/model.cu`의 `max_batch_size` 한 곳에서 정의하고 dequeue와 MPI 메시지 검사에 함께 사용한다.
+배치 상한은 큐 길이 스냅샷 `Q`에서 `clamp(32*floor(Q/64),32,64)`로 계산한다. 큐가 비면 첫 요청까지 기다리고, 요청이 있으면 계산한 상한과 실제 요청 수 중 작은 수를 바로 실행한다. 배치를 채우기 위한 대기나 10ms 타이머는 없다. FIFO이며 GPU 배정 순서는 담당 스레드가 깨어나는 순서다. 모든 GPU가 바쁘면 남은 요청은 중앙 큐에서 기다린다. 배치 상한은 `src/model.cu`의 `max_batch_size` 한 곳에서 정의하고 dequeue와 MPI 메시지 검사에 함께 사용한다.
 
 원격 rank에는 입력 길이와 토큰 ID만 MPI로 보낸다. 원격 GPU가 기존 `decode_batch()`를 실행한 뒤 생성 토큰과 FP32 logits 전체를 CPU 버퍼로 반환한다. Rank 0이 원래 요청 ID와 연결하고, MPI 수신이 끝난 뒤 `online_submit_output()`에 넘겨 완료 시각을 기록한다. 같은 노드는 shared memory, 노드 사이는 기존 UCX InfiniBand 설정을 사용한다.
 
@@ -744,6 +744,43 @@ CUDA 이벤트 구간은 모델 배치 처리 안에 포함되므로 두 값을 
 동적 배치 구상에서 `Q`를 가져오기 직전 큐 길이, `q`를 16 또는 32의 정렬 단위, `r`을 나눌 비율로 정의하면 실제 가져가는 수는 `min(Q, max(32, q*floor(Q/(r*q))))`다. 예를 들어 `Q=535,r=2,q=32`이면 256개가 된다. 큐 대기가 모델 처리만큼 크므로 대기 감소를 목표로 시험할 근거는 있으나, 이번 32 상한의 자료만으로 32 초과 배치의 지연이나 최적 비율을 결정할 수 없다. 이번 작업에서는 배치 정책을 변경하지 않았다.
 
 요청별 원자료는 [requests.csv](tests/request_latency_results/requests.csv), GPU 배치별 원자료는 [batches.csv](tests/request_latency_results/batches.csv), 배치 크기별 집계는 [by_batch_size.csv](tests/request_latency_results/by_batch_size.csv)에 있다.
+
+## 큐 길이 기반 동적 배치: 32~64
+
+사용자가 지정한 `max(32,min(64,32*floor(Q/64)))`를 `src/model.cu`에 적용했다. `Q`는 `online_pending_requests()`를 호출할 때의 대기 요청 수다. 32단위로 내린 뒤 32~64로 제한하며, 실제 가져가는 수는 그 상한과 dequeue 시점의 요청 수 중 작은 수다. Q<128이면 상한 32, Q>=128이면 64다. Q<32이면 있는 요청만 바로 가져간다.
+
+담당자들이 같은 큐 길이를 중복으로 보고 큰 상한을 계산하지 않도록 큐 조회와 dequeue만 공통 mutex로 직렬화했다. 생산자는 기존 큐 mutex로 새 요청을 계속 넣을 수 있으므로 계산에 사용한 스냅샷과 실제 dequeue 직전 큐 길이는 새 도착분만큼 다를 수 있다. 테스트에서는 `policy_pending`, `policy_limit`, 실제 `queue_before`, `queue_after`를 함께 기록해 계산식을 검증한다. GPU 계산·MPI 송수신은 이 mutex 밖에서 병렬로 실행하며 GPU당 미완료 배치 하나를 유지한다. 수정 불가 큐 코드·헤더·Makefile은 바꾸지 않았다.
+
+계측 빌드는 `python3 tests/profile_request_latency.py build dynamic`, 집계는 `python3 tests/profile_request_latency.py summarize dynamic`이다. 64 상한의 계측 원자료는 `obj/dynamic-batching64/`에 생성되며 이전 128 탐색 파일과 구분한다.
+
+같은 Slurm 배정에서 고정 32와 동적 64를 seed 42~46, 각 1024개 요청·8DP·warm-up 없음으로 교차 실행했다. 비교 실행 파일에는 계측을 넣지 않았다. 가중·채점 E2E 단위는 초다.
+
+| Seed | 고정 32 | 동적 64 |
+|---:|---:|---:|
+| 42 | 1.249900 | 1.215375 |
+| 43 | 1.084551 | 1.114786 |
+| 44 | 1.146124 | 1.148414 |
+| 45 | 1.265644 | 1.189610 |
+| 46 | 1.124956 | 1.115219 |
+| 평균 | 1.174235 | 1.156681 |
+
+이번 다섯 시드 평균은 약 1.49% 감소했다. 시드별 개선·악화가 섞였고 각 조건을 한 번씩 실행한 비교다. 모든 실행은 불일치 0/1024였다. 요청대로 현재 실행 정책은 동적 64로 유지한다. 비교 원자료는 [comparison.csv](tests/dynamic_batch64_results/comparison.csv)에 있다.
+
+같은 64 배정에서 다섯 시드의 요청별 프로파일도 수집했다. 총 5120개 요청·155개 배치를 연결했고, 실제 배치 64는 60회·32는 32회였다. 나머지는 큐에 요청이 적을 때 바로 가져간 작은 배치다. 모든 스냅샷에서 `policy_limit=max(32,min(64,32*floor(policy_pending/64)))`와 실제 가져간 수를 검증했고, 다른 소비자가 사이에 가져가지 않음을 `queue_before>=policy_pending`으로 확인했다.
+
+요청 기준 프로파일 집계는 다음과 같다. 단위는 ms이고 같은 배치의 모든 요청에 배치 처리 시간 전체를 연결했다.
+
+| 구간 | 평균 | p95 |
+|---|---:|---:|
+| 큐 대기 | 306.734 | 660.842 |
+| 모델 배치 처리 | 799.905 | 891.940 |
+| CUDA 이벤트 구간 | 799.859 | 891.896 |
+| 배정·전송·제출 잔여 | 52.499 | 97.330 |
+| 요청 E2E | 1159.200 | 1556.470 |
+
+배치 크기별 모델 처리 평균은 32개 596.277ms, 64개 877.950ms였다. 위 CUDA 이벤트 시간은 CPU 커널 발행 틈과 복사를 포함하는 구간이며 순수 커널 합이 아니다. 프로파일도 시드별 불일치 0/1024였고 요청별 E2E 분해·채점 가중 E2E 일치 검사, 상한 64·정책 계산·GPU 배치 번호 검사를 통과했다.
+
+동적 정책의 원자료는 [requests.csv](tests/dynamic_batch64_results/requests.csv), [batches.csv](tests/dynamic_batch64_results/batches.csv), [summary.csv](tests/dynamic_batch64_results/summary.csv), [by_batch_size.csv](tests/dynamic_batch64_results/by_batch_size.csv)에 보관한다. 원본 로그와 타이머 파일은 `obj/dynamic-batching64/`에 있다. 128 탐색은 사용자의 상한 변경 지시에 따라 중단했고 그 배정을 반환한 뒤 64 작업 하나를 제출했다. 작업을 동시에 제출하지 않았고 시간 옵션은 지정하지 않았다.
 
 ## 과제 제약
 
