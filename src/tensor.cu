@@ -366,18 +366,19 @@ __device__ float4 load_four(const float* row, std::size_t column, std::size_t n)
 }
 
 // Shared block and K tile sizes for ordinary and grouped GEMM.
-constexpr unsigned int bx = 8, by = 16, bk = 32;
-constexpr unsigned int bm = 2 * bx; // Two rows per thread.
-static_assert(bx > 0 && by > 0 && bx * by <= 1024, "Invalid GEMM block size");
+constexpr unsigned int bx = 8, by = 32, bk = 32;
+constexpr unsigned int rows_per_thread = 4;
+constexpr unsigned int bm = rows_per_thread * bx;
+static_assert(bx > 0 && by > 0 && bx * by <= 512, "GEMM blocks must use 1..512 threads");
 static_assert(bk > 0 && bm * (bk + 1) * sizeof(float) + bk * by * sizeof(float4) <= 48 * 1024,
               "GEMM shared memory exceeds 48 KiB");
 
-// One thread computes 2 rows x 4 columns, reusing each B float4 in registers.
+// Each thread reuses one B float4 across rows_per_thread input rows.
 __global__ void matmul_kernel(const float* a, const float* b, float* c,
                              std::size_t m, std::size_t n, std::size_t k,
                              const float* bias, std::size_t experts = 0,
                              const int* offsets = nullptr) {
-    __shared__ float tile_a[bm][bk + 1]; // Avoid bank conflicts between rows.
+    __shared__ float tile_a[bm][bk + 1]; // Pad the row stride to reduce bank conflicts.
     __shared__ float4 tile_b[bk][by];
     auto row_base = static_cast<std::size_t>(blockIdx.x) * bm;
     auto row_end = m;
@@ -397,11 +398,11 @@ __global__ void matmul_kernel(const float* a, const float* b, float* c,
         b += expert * k * n;
     }
     const auto column_base = static_cast<std::size_t>(blockIdx.y) * by * 4;
-    const auto row = row_base + 2 * threadIdx.x;
+    const auto row = row_base + rows_per_thread * threadIdx.x;
     const auto column = column_base + threadIdx.y * 4;
     const auto thread = threadIdx.y * bx + threadIdx.x;
     if (row_base >= row_end || column_base >= n) return;
-    float4 sum[2] = {};
+    float4 sum[rows_per_thread] = {};
     for (std::size_t base = 0; base < k; base += bk) {
         for (unsigned int i = thread; i < bm * bk; i += bx * by) {
             const auto r = row_base + i / bk, p = base + i % bk;
@@ -417,8 +418,8 @@ __global__ void matmul_kernel(const float* a, const float* b, float* c,
             for (unsigned int p = 0; p < bk && base + p < k; ++p) {
                 const float4 bv = tile_b[p][threadIdx.y];
                 #pragma unroll
-                for (unsigned int r = 0; r < 2; ++r) {
-                    const float av = tile_a[2 * threadIdx.x + r][p];
+                for (unsigned int r = 0; r < rows_per_thread; ++r) {
+                    const float av = tile_a[rows_per_thread * threadIdx.x + r][p];
                     sum[r].x = __fmaf_rn(av, bv.x, sum[r].x);
                     sum[r].y = __fmaf_rn(av, bv.y, sum[r].y);
                     sum[r].z = __fmaf_rn(av, bv.z, sum[r].z);
@@ -430,7 +431,7 @@ __global__ void matmul_kernel(const float* a, const float* b, float* c,
     }
     if (row >= row_end || column >= n) return;
     #pragma unroll
-    for (unsigned int r = 0; r < 2; ++r) {
+    for (unsigned int r = 0; r < rows_per_thread; ++r) {
         if (row + r >= row_end) continue;
         float4 value = sum[r];
         if (bias) {
