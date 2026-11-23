@@ -366,19 +366,20 @@ __device__ float4 load_four(const float* row, std::size_t column, std::size_t n)
 }
 
 // Shared block and K tile sizes for ordinary and grouped GEMM.
-constexpr unsigned int bx = 8, by = 32, bk = 32;
+constexpr unsigned int bx = 8, by = 16, bk = 32;
+constexpr unsigned int bm = 2 * bx; // Two rows per thread.
 static_assert(bx > 0 && by > 0 && bx * by <= 1024, "Invalid GEMM block size");
-static_assert(bk > 0 && bx * (bk + 1) * sizeof(float) + bk * by * sizeof(float4) <= 48 * 1024,
+static_assert(bk > 0 && bm * (bk + 1) * sizeof(float) + bk * by * sizeof(float4) <= 48 * 1024,
               "GEMM shared memory exceeds 48 KiB");
 
-// One thread computes four adjacent output columns of one row: A[M,K] * B[K,N].
+// One thread computes 2 rows x 4 columns, reusing each B float4 in registers.
 __global__ void matmul_kernel(const float* a, const float* b, float* c,
                              std::size_t m, std::size_t n, std::size_t k,
                              const float* bias, std::size_t experts = 0,
                              const int* offsets = nullptr) {
-    __shared__ float tile_a[bx][bk + 1]; // Avoid bank conflicts between rows.
+    __shared__ float tile_a[bm][bk + 1]; // Avoid bank conflicts between rows.
     __shared__ float4 tile_b[bk][by];
-    auto row_base = static_cast<std::size_t>(blockIdx.x) * bx;
+    auto row_base = static_cast<std::size_t>(blockIdx.x) * bm;
     auto row_end = m;
     if (offsets) {
         // Assign whole blocks to one expert; only the final block needs padding.
@@ -386,23 +387,23 @@ __global__ void matmul_kernel(const float* a, const float* b, float* c,
         std::size_t expert = 0;
         for (; expert < experts; ++expert) {
             const auto count = static_cast<std::size_t>(offsets[expert + 1] - offsets[expert]);
-            const auto tiles = (count + bx - 1) / bx;
+            const auto tiles = (count + bm - 1) / bm;
             if (tile < tiles) break;
             tile -= tiles;
         }
         if (expert == experts) return;
-        row_base = offsets[expert] + tile * bx;
+        row_base = offsets[expert] + tile * bm;
         row_end = offsets[expert + 1];
         b += expert * k * n;
     }
     const auto column_base = static_cast<std::size_t>(blockIdx.y) * by * 4;
-    const auto row = row_base + threadIdx.x;
+    const auto row = row_base + 2 * threadIdx.x;
     const auto column = column_base + threadIdx.y * 4;
     const auto thread = threadIdx.y * bx + threadIdx.x;
     if (row_base >= row_end || column_base >= n) return;
-    float4 sum = make_float4(0, 0, 0, 0);
+    float4 sum[2] = {};
     for (std::size_t base = 0; base < k; base += bk) {
-        for (unsigned int i = thread; i < bx * bk; i += bx * by) {
+        for (unsigned int i = thread; i < bm * bk; i += bx * by) {
             const auto r = row_base + i / bk, p = base + i % bk;
             tile_a[i / bk][i % bk] = r < row_end && p < k ? a[r * k + p] : 0.0f;
         }
@@ -414,27 +415,36 @@ __global__ void matmul_kernel(const float* a, const float* b, float* c,
         __syncthreads();
         if (row < row_end && column < n) {
             for (unsigned int p = 0; p < bk && base + p < k; ++p) {
-                const float av = tile_a[threadIdx.x][p];
                 const float4 bv = tile_b[p][threadIdx.y];
-                sum.x = __fmaf_rn(av, bv.x, sum.x);
-                sum.y = __fmaf_rn(av, bv.y, sum.y);
-                sum.z = __fmaf_rn(av, bv.z, sum.z);
-                sum.w = __fmaf_rn(av, bv.w, sum.w);
+                #pragma unroll
+                for (unsigned int r = 0; r < 2; ++r) {
+                    const float av = tile_a[2 * threadIdx.x + r][p];
+                    sum[r].x = __fmaf_rn(av, bv.x, sum[r].x);
+                    sum[r].y = __fmaf_rn(av, bv.y, sum[r].y);
+                    sum[r].z = __fmaf_rn(av, bv.z, sum[r].z);
+                    sum[r].w = __fmaf_rn(av, bv.w, sum[r].w);
+                }
             }
         }
         __syncthreads();
     }
     if (row >= row_end || column >= n) return;
-    if (bias) {
-        const float4 v = load_four(bias, column, n);
-        sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
-    }
-    if (n % 4 == 0) reinterpret_cast<float4*>(c + row * n)[column / 4] = sum;
-    else {
-        c[row * n + column] = sum.x;
-        if (column + 1 < n) c[row * n + column + 1] = sum.y;
-        if (column + 2 < n) c[row * n + column + 2] = sum.z;
-        if (column + 3 < n) c[row * n + column + 3] = sum.w;
+    #pragma unroll
+    for (unsigned int r = 0; r < 2; ++r) {
+        if (row + r >= row_end) continue;
+        float4 value = sum[r];
+        if (bias) {
+            const float4 v = load_four(bias, column, n);
+            value.x += v.x; value.y += v.y; value.z += v.z; value.w += v.w;
+        }
+        float* output = c + (row + r) * n;
+        if (n % 4 == 0) reinterpret_cast<float4*>(output)[column / 4] = value;
+        else {
+            output[column] = value.x;
+            if (column + 1 < n) output[column + 1] = value.y;
+            if (column + 2 < n) output[column + 2] = value.z;
+            if (column + 3 < n) output[column + 3] = value.w;
+        }
     }
 }
 
@@ -606,7 +616,7 @@ void matmul(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c,
     TensorDeviceGuard guard(device);
     const auto m = a.size(0), n = b.size(1), k = a.size(1);
     const dim3 block(bx, by);
-    const dim3 grid(static_cast<unsigned int>((m + bx - 1) / bx),
+    const dim3 grid(static_cast<unsigned int>((m + bm - 1) / bm),
                     static_cast<unsigned int>((n + 4 * by - 1) / (4 * by)));
     matmul_kernel<<<grid,block>>>(a.data(), b.data(), c.data(), m, n, k, bias ? bias->data() : nullptr);
     check_cuda_error(cudaGetLastError(), "GPU row float4 matmul");
@@ -624,7 +634,7 @@ void grouped_matmul(const DeviceTensor& a, const DeviceTensor& weights, DeviceTe
     TensorDeviceGuard guard(device);
     const auto m = a.size(0), n = weights.size(2), k = a.size(1);
     const dim3 block(bx, by);
-    const dim3 grid(static_cast<unsigned int>((m + bx - 1) / bx + weights.size(0) - 1),
+    const dim3 grid(static_cast<unsigned int>((m + bm - 1) / bm + weights.size(0) - 1),
                     static_cast<unsigned int>((n + 4 * by - 1) / (4 * by)));
     matmul_kernel<<<grid,block>>>(a.data(), weights.data(), c.data(), m, n, k, nullptr, weights.size(0), offsets);
     check_cuda_error(cudaGetLastError(), "GPU grouped row float4 matmul");
