@@ -469,6 +469,55 @@ OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=
 
 재현: `python3 tests/profile_phase_summary.py`. SQLite 원시 데이터는 읽기 전용으로 열고, 모든 커널이 정확히 한 단계에 배정됐는지와 함수별 호출 수, 단계·하위 구간 합계를 검증한다. 결과는 `obj/batch32-profile/phase_summary.csv`, `phase_categories.csv`, `phase_matmuls.csv`, `phase_kernels.csv`, `phase_functions.csv`에 저장한다.
 
+### FP32 GEMM가 크게 빨라지지 않은 원인 분석
+
+같은 배치 32·입력 32토큰·출력 8토큰·prefix hit 조건으로 새 FP32 NVTX/Nsight Systems 추적을 3회 수집하고 교체 전 추적과 비교했다. 실제 제출 코드의 변경은 없고, 프로파일용 빌드만 별도 `obj/fp32-profile/`에 저장했다. 새 추적의 E2E는 평균 810.102ms였으며 생성 토큰 검사를 모두 통과했다. 아래 단계 경과 시간은 초기화·CPU 출력 처리를 포함하는 기존 단계 정의와 같다.
+
+| 단계 | 이전 4항 Tensor Core 경과(ms) | FP32 경과(ms) | 이전 GPU 커널(ms) | FP32 GPU 커널(ms) |
+|---|---:|---:|---:|---:|
+| prefill | 440.879 | 403.519 | 429.234 | 392.589 |
+| decode | 396.650 | 406.571 | 379.174 | 391.268 |
+
+Decode 열은 나머지 출력 7토큰의 합계다. Prefill 개선분 일부가 decode의 회귀로 상쇄됐다. 모든 행렬곱을 한 커널로 구현했다고 해서 모든 shape에 같은 타일이 효율적인 것은 아니다.
+
+| 단계 | 연산 | 이전 GPU 합계(ms) | FP32 GPU 합계(ms) |
+|---|---|---:|---:|
+| prefill | QKV | 131.665 | 109.498 |
+| prefill | O projection | 85.191 | 70.374 |
+| prefill | MoE W1 | 53.775 | 58.705 |
+| prefill | MoE W3 | 53.788 | 58.727 |
+| prefill | MoE W2 | 45.092 | 36.427 |
+| prefill | LM Head | 1.555 | 1.328 |
+| decode | QKV | 69.491 | 80.393 |
+| decode | O projection | 35.373 | 40.983 |
+| decode | MoE W1 | 74.833 | 73.892 |
+| decode | MoE W3 | 75.576 | 74.597 |
+| decode | MoE W2 | 82.165 | 81.471 |
+| decode | LM Head | 10.779 | 9.205 |
+
+Decode expert용 `grouped_small_kernel`은 원래 FP32였으므로 교체하지 않았다. 교체 전 이 부분만 232.574ms였다. 네 번의 MMA를 제거한 것은 전체 모델 연산량이 1/4로 줄어든다는 뜻이 아니며, 한 MMA가 수행하던 행렬 연산을 여러 일반 FP32 명령으로 계산해야 한다.
+
+Nsight Compute는 해당 노드에 다른 NCU 인스턴스가 없는 것을 확인하고 개인 `TMPDIR`을 사용해 이전 공유 lock 파일 권한 문제를 해결했다. 공식 [Nsight Compute 가이드](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)에 설명된 임시 디렉터리 설정을 사용했다. 대표 prefill QKV와 첫 decode QKV를 각각 1개씩 `SpeedOfLight`, `LaunchStats`, `Occupancy`로 수집했다. GPU 클록을 강제로 고정하지 않았고, counter replay 중의 9초대 프로그램 실행 시간은 실제 E2E로 사용하지 않는다.
+
+| 대표 QKV 커널 | Prefill FP32 tile64 | Decode FP32 tile32 |
+|---|---:|---:|
+| 행렬 `(M,N,K)` | `(992,3072,4096)` | `(32,3072,4096)` |
+| 블록 수 | 768 | 96 |
+| 스레드/블록 | 256 | 64 |
+| 레지스터/스레드 | 48 | 96 |
+| 이론 점유율 | 83.33% | 41.67% |
+| 실제 점유율 | 67.63% | 4.94% |
+| DRAM 처리율 | 14.14% | 16.56% |
+| L1/TEX 처리율 | 90.33% | 31.22% |
+
+Decode QKV는 82개 SM에 96개 블록, 블록당 2warp만 제공하므로 하드웨어를 채울 만큼 병렬 작업이 없다. 높은 레지스터 사용량도 이론 점유율을 제한하지만, 관측한 4.94%의 낮은 점유율에는 작은 grid가 더 직접적인 원인이다. NCU 역시 grid가 너무 작고 SM당 약 1.2블록밖에 없어 동기화 대기를 숨기기 어렵다고 진단했다.
+
+Prefill 대표 커널에서는 SM load/store 발행 경로 지표가 84.50%, FMA pipe active가 21.52%였다. NCU의 aggregate Compute(SM) Throughput 84.50%는 FMA 연산기가 피크에 가깝다는 의미가 아니다. DRAM 포화보다는 load/store 명령 처리와 온칩 데이터 접근의 비용을 우선 조사할 근거다. 어느 메모리 접근이 원인인지를 더 세분하려면 추가 memory/scheduler 분석이 필요하다.
+
+따라서 다음 개선 대상은 decode의 작은 M에 맞는 블록 수·스레드·타일 배치다. Prefill에서는 타일 내부 데이터 재사용과 load/store 명령량을 살펴본다. 현재 FP32는 단순한 공유 메모리/레지스터 타일 GEMM으로, shape별로 튜닝이 끝난 구현은 아니다. 진단 중 production 커널은 변경하지 않았다.
+
+재현용 빌드·집계는 `python3 tests/profile_batch.py obj/fp32-profile`, `python3 tests/profile_phase_summary.py obj/fp32-profile`로 출력 폴더를 지정할 수 있다. 원시 데이터와 각 단계 CSV, `matmul64.ncu-rep`·`matmul32.ncu-rep`, `ncu64-metrics.csv`·`ncu32-metrics.csv`, 상세 진단 txt는 해당 폴더에 저장했다.
+
 ## 과제 제약
 
 - x86 intrinsics, Pthread, OpenMP, MPI, CUDA 사용 가능. cuBLAS·cuDNN 등 외부 연산 라이브러리는 사용 불가.

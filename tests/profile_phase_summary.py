@@ -4,9 +4,10 @@ import collections
 import csv
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1] / "obj/batch32-profile"
+ROOT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "obj/batch32-profile"
 db = sqlite3.connect(f"file:{ROOT / 'batch32.sqlite'}?mode=ro", uri=True)
 ranges = collections.defaultdict(list)
 for start, end, name, tid in db.execute(
