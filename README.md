@@ -6,7 +6,7 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 
 - 2노드 × GPU 4장에 모델을 복제하는 8DP를 구현했다. GPU가 비면 중앙 큐에서 최대 32개 요청을 받아 바로 실행한다. GPU 8장 전체에서 최대 256개 요청을 동시에 처리한다.
 - `DeviceTensor`는 CUDA 메모리 소유권, CPU↔GPU/동일 GPU 내 복사, reshape, fill/zero를 지원한다.
-- GPU Embedding·Attention·MoE를 연결하고 FP32 GEMM·grouped MoE·연산 결합·CUDA 메모리 풀을 적용했다. 가중치·KV cache는 FP32로 유지한다.
+- GPU Embedding·Attention·MoE를 연결하고 행별 float4 FP32 GEMM·grouped MoE·연산 결합·CUDA 메모리 풀을 적용했다. 가중치·KV cache는 FP32로 유지한다.
 - 기본 배칭·FP32 KV cache·요청 간 prefix cache와 MPI 요청 분배를 구현했다. 부하·priority 기반 배치 정책은 아직 구현하지 않았다.
 - FP32 가중치 약 14GiB, 입력 길이 6~32토큰, 최대 생성 길이 8토큰.
 
@@ -149,7 +149,7 @@ Prefill에서 32개 레이어의 K/V를 GPU에 저장하고 첫 출력 토큰을
 
 배치마다 각 레이어에 K/V 텐서와 공용 RoPE 테이블 포인터를 담은 `KVCache`를 할당하고 배치 종료 시 해제한다. 각 텐서는 `[batch * capacity, 512]` FP32이며 `capacity = 최대 입력 길이 + 출력 한도 - 1`이다. 제공 입력의 최대 길이 32와 출력 한도 8에서는 요청당 최대 39토큰, 모든 레이어의 K/V 합계 4.875MiB를 예약한다. 실행 중인 배치에 새 요청을 추가하지 않는다. EOS 요청은 출력 생성을 중단하되 캐시 슬롯을 고정하려고 해당 행의 계산은 배치가 끝날 때까지 유지한다. 요청 사이에서는 아래 prefix cache를 통해 앞부분의 K/V를 재사용한다.
 
-별도 Fast/Reference 실행 모드는 없다. 행렬곱은 모두 일반 FP32 FMA를 사용하며 Tensor Core·TF32 보정은 제거했다. 작은 행렬은 기존 warp 내적을 사용하고, 큰 행렬은 32×32 또는 64×64 공유 메모리 타일과 스레드당 4×4 레지스터 누적을 사용하는 `matmul_fp32_kernel`로 계산한다. K축은 32개씩 읽고 계산하며, 일반 projection과 grouped expert가 같은 구현을 사용한다. 공유 메모리에는 bank conflict 방지용 한 칸 padding을 둔다. 병렬 reduction과 FMA 때문에 이전 기준 구현과 비트 단위로 같지는 않으며 정확도는 제공된 전체 토큰·logits validation으로 판정한다. 실행 코드는 과제에서 수정 가능한 원본 파일에만 두고, 테스트만 `tests/`에 별도로 둔다.
+별도 Fast/Reference 실행 모드는 없다. GPU 행렬곱은 일반·grouped 모두 같은 `matmul_kernel`을 사용한다. 한 스레드가 한 행의 연속된 출력 4개를 FP32 FMA로 계산하며 블록 크기는 `(1,32)`, grid는 `(M,ceil(N/128))`이다. 32/64 타일·공유 메모리·작은 행렬 분기는 제거했다. Projection·expert 가중치는 로딩 때 한 번 `[N,K]`에서 `[K,N]`으로 전치해 float4 연속 로드를 사용한다. Router는 기준 누적 순서를 유지하는 전용 커널과 원래 가중치 배치를 사용한다. 정확도는 제공된 전체 토큰·logits validation으로 판정한다. 실행 코드는 수정 가능한 원본 파일에만 둔다.
 
 ```bash
 make
@@ -298,8 +298,9 @@ srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:2 \
 
 `Tensor`와 `DeviceTensor`의 기본 연산은 같은 `tensor_ops` 함수 이름을 사용한다. 인자 타입에 따라 CPU/GPU 구현이 선택된다. GPU 함수는 출력 텐서를 미리 할당해서 전달하며, 비어 있지 않은 모든 인자가 같은 GPU에 있어야 한다. 중간 CPU 복사 없이 기본 CUDA stream에 작업을 등록한다.
 
-- `matmul_transposed`: 작은 행렬은 FP32 warp 병렬 내적, 큰 행렬은 FP32 공유 메모리·레지스터 타일 GEMM을 사용한다. 선택 bias를 마지막 저장에 결합한다. 출력과 입력은 서로 달라야 한다.
-- `grouped_matmul`: expert별 GPU 개수·offset과 `[experts,N,K]` 가중치로 묶인 행렬곱을 실행한다. 작은 expert 작업은 공용 warp 작업 목록으로 분배한다.
+- GPU `matmul`: `[M,K] × [K,N] → [M,N]`을 행별 float4 커널로 계산한다. 선택 bias를 마지막 저장에 결합하고 입력·출력 alias는 허용하지 않는다. CPU 참조의 `matmul_transposed`는 기존 `[N,K]` 가중치 계약을 유지한다.
+- GPU `transpose`: 2D 행렬 또는 3D expert 묶음의 마지막 두 차원을 전치한다. 가중치 로딩 때 한 번 사용한다.
+- `grouped_matmul`: `[experts,K,N]` 가중치와 GPU offsets로 expert를 선택하고 같은 행별 float4 커널을 사용한다. Counts는 routing·packing에서만 사용한다.
 - `silu_mul_inplace`: SiLU와 up projection의 원소별 곱을 한 커널로 처리한다.
 - `add_inplace`, `add_bias_inplace`, `mul`, `silu`: 원소별 커널. `mul(a,b,a)`와 `silu(x,x)`를 지원한다. SiLU의 exp는 CPU 기준 구현과 같이 double로 계산한 뒤 float로 변환한다.
 - `layer_norm`: 행을 공유 메모리에 읽고 평균·분산을 warp와 block 단위로 병렬 합산한다. `layer_norm(x,w,b,eps,x)`를 지원한다.
@@ -319,9 +320,9 @@ OMP_NUM_THREADS=4 srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 \
   --tool racecheck --error-exitcode 1 ./obj/device_ops_test --small-matmul
 ```
 
-기본 테스트는 실제 모델 차원의 행렬곱을 모든 출력 원소의 독립 double 누적으로 검사하고, 32/64 타일 경계와 grouped expert의 빈 그룹·불균일 크기, bias 결합·RoPE 테이블, 제자리 연산, 빈 텐서와 잘못된 입력, RoPE 시작 위치, MLP→residual→LayerNorm 연속 실행, 다른 GPU의 잘못된 인자와 GPU 선택 복원을 검사한다. Racecheck에서는 큰 행렬곱을 제외하고 같은 커널의 타일 경계와 공유 메모리 동기화를 검사한다.
+기본 테스트는 실제 모델 차원의 행렬곱을 모든 출력 원소의 독립 double 누적으로 검사하고, 홀수 행렬 크기·4열 경계와 grouped expert의 빈 그룹·불균일 크기, bias 결합·RoPE 테이블, 제자리 연산, 빈 텐서와 잘못된 입력, RoPE 시작 위치, MLP→residual→LayerNorm 연속 실행, 다른 GPU의 잘못된 인자와 GPU 선택 복원을 검사한다. Racecheck에서는 작은 행렬과 경계 크기의 출력 쓰기, LayerNorm 등 공유 메모리 연산의 경쟁 상태를 검사한다.
 
-## FP32 GEMM 전환
+## FP32 GEMM 전환 — 이전 타일 버전
 
 모든 행렬곱에서 Tensor Core·TF32 분해·4항 MMA 보정을 제거했다. 큰 행렬은 `matmul_fp32_kernel<32/64>`가 일반 FP32 `__fmaf_rn`으로 계산한다. 각 블록이 공유 메모리에 K축 32개씩 읽고, 스레드마다 4×4 결과를 레지스터에 누적한 뒤 출력한다. 공유 메모리의 한 칸 padding으로 bank conflict를 피한다. 별도 Tensor Core 모드나 fallback 버전은 남기지 않았다. 기존 작은 행렬·작은 expert의 FP32 warp 내적과 정확한 누적 순서를 유지하는 router는 그대로 사용한다.
 
@@ -469,7 +470,7 @@ OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=
 
 재현: `python3 tests/profile_phase_summary.py`. SQLite 원시 데이터는 읽기 전용으로 열고, 모든 커널이 정확히 한 단계에 배정됐는지와 함수별 호출 수, 단계·하위 구간 합계를 검증한다. 결과는 `obj/batch32-profile/phase_summary.csv`, `phase_categories.csv`, `phase_matmuls.csv`, `phase_kernels.csv`, `phase_functions.csv`에 저장한다.
 
-### FP32 GEMM가 크게 빨라지지 않은 원인 분석
+### 타일 FP32 GEMM가 크게 빨라지지 않은 원인 분석 — 이전 버전
 
 같은 배치 32·입력 32토큰·출력 8토큰·prefix hit 조건으로 새 FP32 NVTX/Nsight Systems 추적을 3회 수집하고 교체 전 추적과 비교했다. 실제 제출 코드의 변경은 없고, 프로파일용 빌드만 별도 `obj/fp32-profile/`에 저장했다. 새 추적의 E2E는 평균 810.102ms였으며 생성 토큰 검사를 모두 통과했다. 아래 단계 경과 시간은 초기화·CPU 출력 처리를 포함하는 기존 단계 정의와 같다.
 
@@ -517,6 +518,41 @@ Prefill 대표 커널에서는 SM load/store 발행 경로 지표가 84.50%, FMA
 따라서 다음 개선 대상은 decode의 작은 M에 맞는 블록 수·스레드·타일 배치다. Prefill에서는 타일 내부 데이터 재사용과 load/store 명령량을 살펴본다. 현재 FP32는 단순한 공유 메모리/레지스터 타일 GEMM으로, shape별로 튜닝이 끝난 구현은 아니다. 진단 중 production 커널은 변경하지 않았다.
 
 재현용 빌드·집계는 `python3 tests/profile_batch.py obj/fp32-profile`, `python3 tests/profile_phase_summary.py obj/fp32-profile`로 출력 폴더를 지정할 수 있다. 원시 데이터와 각 단계 CSV, `matmul64.ncu-rep`·`matmul32.ncu-rep`, `ncu64-metrics.csv`·`ncu32-metrics.csv`, 상세 진단 txt는 해당 폴더에 저장했다.
+
+## 행별 float4 GEMM
+
+사용자가 제시한 단순한 행별 커널로 변경했다. 한 스레드가 한 행의 연속된 출력 4개를 담당하고, K축을 순서대로 순회해 `float4 sum`의 네 성분에 FP32 FMA를 누적한다. 블록은 `(1,32)`, grid는 `(M,ceil(N/128))`이다. 공유 메모리·스레드당 4×4 타일·32/64 크기 분기·작은 행렬용 별도 커널은 제거했다. 일반 projection과 expert 모두 같은 `matmul_kernel`을 사용하며 expert 입력의 packed 행이 속하는 가중치는 offsets로 선택한다.
+
+기존 파일의 가중치는 `[N,K]`이므로 로딩 시 마지막 두 차원을 한 번 전치한다. GPU projection 가중치는 `[K,N]`, expert 묶음은 `[16,K,N]`으로 보관한다. CPU 참조 `matmul_transposed`와 모델 데이터 파일은 바꾸지 않았다. 전치는 각 가중치 로딩 때 한 번만 하며, 추론마다 H2D 복사나 전치를 하지 않는다. 모델의 N은 모두 4의 배수라 연속 `float4` 로드·저장을 사용한다. 테스트의 홀수 N은 마지막 열 경계를 검사하는 scalar 접근으로 처리한다. Router는 기준 누적 순서의 전용 커널과 기존 `[16,4096]` 가중치를 유지한다.
+
+빌드된 코드의 `LDG.E.128`·`STG.E.128`으로 실제 벡터 로드·저장이 생성됨을 확인했다. CPU·독립 double 참조, bias·홀수 차원·K=0·빈/불균일 expert·GPU 선택 복원 검사를 통과했다. Memcheck 오류·누수 0건, racecheck 오류·경고 0건이었다. 일반 행렬곱의 최대 CPU/GPU 절대 오차는 `2.6226e-6`, grouped는 `1.90735e-6`이었다.
+
+같은 RTX 3090에서 입력 32·출력 8·고정 배치 32를 워밍업 1회 후 3회씩 순차 비교했다. 모든 생성 토큰이 정답과 같았고, 모델 로딩·검증·온라인 큐 대기는 측정에서 제외했다.
+
+| 구현 | E2E 평균(초) | 3회 최소~최대(초) |
+|---|---:|---:|
+| 이전 FP32 공유 메모리·4×4 레지스터 타일 | 0.813326 | 0.806892~0.820492 |
+| 행별 float4 | 1.803839 | 1.797024~1.807395 |
+
+현재 단순 행별 구현은 고정 배치에서 약 2.22배 느렸다. 요청한 커널 구조를 구현한 상태이며 성능 개선으로 기록하지 않는다.
+
+8DP·GPU당 최대 배치 32·1024개 요청·출력 최대 8토큰·새 모델·warm-up 없음 조건으로 seed 42·43 두 개만 검사했다. 전체 처리 시간은 로딩·검증·저장을 제외하고, 가중 E2E에는 온라인 큐 대기가 포함된다.
+
+| Seed | 불일치/1024 | 전체 처리(초) | 가중·채점 E2E(초) |
+|---:|---:|---:|---:|
+| 42 | 0 | 7.892775 | 4.411711 |
+| 43 | 0 | 8.010212 | 4.377851 |
+
+두 seed 모두 정답 검증을 통과했고 평균 가중 E2E는 4.394781초였다. 기존 FP32 타일 구현 평균 1.609675초보다 높아졌다. 연산 검사·sanitizer·변경 전후 벤치마크·두 seed 검증·Nsight 추적을 한 Slurm 배정 안에서 순차 실행했다. 시간 옵션은 지정하지 않았고 종료 후 배정을 반환했다.
+
+동일 입력의 새 Nsight 추적도 3회 수집하고 `tests/profile_phase_summary.py`로 분리했다. 단계 경과 시간은 prefill부터 첫 토큰 저장까지와 나머지 7회 decode 및 정리 구간이다.
+
+| 단계 | 이전 FP32 타일 경과(ms) | 행별 float4 경과(ms) | 행별 float4 GPU 커널(ms) |
+|---|---:|---:|---:|
+| Prefill | 403.519 | 1148.138 | 1137.799 |
+| Decode 7회 | 406.571 | 653.312 | 635.551 |
+
+Prefill·decode 모두 느려졌다. 기존 타일의 입력·가중치 재사용을 제거한 영향 등을 추가 분석할 수 있는 자료이며, 이 프로파일만으로 단일 하드웨어 병목을 확정하지 않는다. Nsight 원본과 단계별 CSV는 `obj/row4-profile/`, 검사·검증 로그와 벤치마크 CSV는 `obj/row4-*`, `obj/before-row4-b32.*`에 저장했다.
 
 ## 과제 제약
 

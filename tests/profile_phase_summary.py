@@ -83,7 +83,7 @@ for gpu_start, gpu_end, name, start, end, tid in rows:
     if expert is not None:
         # PhiMoE always calls grouped_matmul in W1, W3, W2 order.
         operation = ["MoE W1", "MoE W3", "MoE W2"][expert % 3]
-    elif inside["ops::matmul_transposed"] is not None:
+    elif inside.get("ops::matmul") is not None or inside.get("ops::matmul_transposed") is not None:
         operation = ("QKV" if inside["Linear::forward"] is None else "O projection") if category == "Attention" else "LM Head"
     elif "router_scores_kernel" in name:
         operation = "Router"

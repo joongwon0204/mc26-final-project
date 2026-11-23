@@ -115,11 +115,14 @@ namespace tensor_ops {
 // GPU overloads: preallocate outputs and keep all nonempty operands on one GPU.
 // Work is queued on that GPU's default stream; the caller's device is restored.
 // mul/silu/layer_norm allow output to alias input. Matmul does not.
-void matmul_transposed(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c,
-                       const DeviceTensor* bias = nullptr);
-// Expert weights [experts,N,K]; packed A/C rows are partitioned by GPU offsets/counts.
+// Transpose the last two dimensions, used once at weight loading.
+DeviceTensor transpose(const DeviceTensor& x);
+// A[M,K] * B[K,N] -> C[M,N].
+void matmul(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c,
+            const DeviceTensor* bias = nullptr);
+// Expert weights [experts,K,N]; packed A/C rows are partitioned by GPU offsets.
 void grouped_matmul(const DeviceTensor& a, const DeviceTensor& weights, DeviceTensor& c,
-                    const int* counts, const int* offsets);
+                    const int* offsets);
 void silu_mul_inplace(DeviceTensor& gate, const DeviceTensor& up);
 void add_inplace(DeviceTensor& a, const DeviceTensor& b);
 void add_bias_inplace(DeviceTensor& a, const DeviceTensor& bias);

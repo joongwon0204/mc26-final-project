@@ -225,7 +225,7 @@ DeviceTensor load_expert_weights(const ModelLoader& loader, const std::string& b
         check_cuda_error(cudaMemcpy(weights.data() + e * out * in, host.data(), host.size() * sizeof(float),
                                      cudaMemcpyHostToDevice), "upload packed expert weights");
     }
-    return weights;
+    return tensor_ops::transpose(weights);
 }
 
 DeviceTensor load_qkv(const ModelLoader& loader, const std::string& base, const std::string& kind) {
@@ -251,6 +251,7 @@ DeviceTensor load_qkv(const ModelLoader& loader, const std::string& base, const 
     }
     DeviceTensor result(packed.shape(), false);
     result.copy_from_host(packed);
+    if (!bias) return tensor_ops::transpose(result);
     return result;
 }
 
@@ -383,15 +384,15 @@ void combine_expert(const DeviceTensor& packed, const int* tokens, DeviceTensor&
 } // namespace layer_ops
 
 Linear::Linear(const ModelLoader& loader, const std::string& weight, const std::string& bias)
-    : weight_(loader.load_device(weight)) {
+    : weight_(tensor_ops::transpose(loader.load_device(weight))) {
     if (!bias.empty() && loader.has(bias)) bias_ = loader.load_device(bias);
 }
 
 void Linear::forward(const DeviceTensor& x, DeviceTensor& y) const {
-    if (x.ndim() != 2 || weight_.ndim() != 2 || x.size(1) != weight_.size(1))
+    if (x.ndim() != 2 || weight_.ndim() != 2 || x.size(1) != weight_.size(0))
         throw std::invalid_argument("GPU Linear expects [rows,input_size]");
-    DeviceTensor result({x.size(0), weight_.size(0)}, false);
-    tensor_ops::matmul_transposed(x, weight_, result, bias_.size() ? &bias_ : nullptr);
+    DeviceTensor result({x.size(0), weight_.size(1)}, false);
+    tensor_ops::matmul(x, weight_, result, bias_.size() ? &bias_ : nullptr);
     y = std::move(result);
 }
 
@@ -424,11 +425,11 @@ void PhiMoE::forward(const DeviceTensor& x, DeviceTensor& y) const {
                                        input.data(), rows, width);
     check_cuda_error(cudaGetLastError(), "GPU grouped expert gather kernel");
     DeviceTensor gate({rows * 2, mc26::EXPERT_INTERMEDIATE_SIZE}, false), up(gate.shape(), false);
-    tensor_ops::grouped_matmul(input, w1_, gate, counts.data(), offsets.data());
-    tensor_ops::grouped_matmul(input, w3_, up, counts.data(), offsets.data());
+    tensor_ops::grouped_matmul(input, w1_, gate, offsets.data());
+    tensor_ops::grouped_matmul(input, w3_, up, offsets.data());
     tensor_ops::silu_mul_inplace(gate, up);
     DeviceTensor output({rows * 2, width}, false);
-    tensor_ops::grouped_matmul(gate, w2_, output, counts.data(), offsets.data());
+    tensor_ops::grouped_matmul(gate, w2_, output, offsets.data());
     combine_grouped_kernel<<<blocks_for(result.size()),256>>>(output.data(), slots.data(),
                                                               result.data(), result.size(), width);
     check_cuda_error(cudaGetLastError(), "GPU grouped expert combine kernel");
@@ -455,8 +456,8 @@ void PhiAttention::forward(const DeviceTensor& x, DeviceTensor& y,
         cache.key.device() != x.device() || cache.value.device() != x.device())
         throw std::invalid_argument("invalid attention KV cache or positions");
     const auto capacity = cache.key.size(0) / (s / sequence_length);
-    DeviceTensor packed({s, qkv_weight_.size(0)}, false);
-    tensor_ops::matmul_transposed(x, qkv_weight_, packed, &qkv_bias_);
+    DeviceTensor packed({s, qkv_weight_.size(1)}, false);
+    tensor_ops::matmul(x, qkv_weight_, packed, &qkv_bias_);
     DeviceTensor q({s, mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM}, false);
     const auto pairs = s * (mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS) * mc26::HEAD_DIM / 2;
     qkv_rope_cache_kernel<<<blocks_for(pairs),256>>>(packed.data(), q.data(), cache.key.data(),

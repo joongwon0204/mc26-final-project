@@ -82,20 +82,20 @@ void test_matmul(bool small_only) {
         const Tensor b = values({n, k}, 23, 0.25f);
         Tensor expected({m, n});
         tensor_ops::matmul_transposed(a, b, expected);
-        auto da = upload(a), db = upload(b);
+        auto da = upload(a), db = tensor_ops::transpose(upload(b));
         DeviceTensor dc({m, n});
         dc.fill(123.0f); // Matmul must overwrite the entire output.
-        tensor_ops::matmul_transposed(da, db, dc);
-        // FMA and parallel dot reductions may differ from CPU accumulation order.
+        tensor_ops::matmul(da, db, dc);
+        // FMA may differ from CPU accumulation order.
         compare("matmul", dc, expected, 1.0e-4, 1.0e-4);
 
         const Tensor bias = values({n}, 29, 0.25f);
         auto dbias = upload(bias);
         Tensor biased = expected;
         tensor_ops::add_bias_inplace(biased, bias);
-        tensor_ops::matmul_transposed(da, db, dc, &dbias);
+        tensor_ops::matmul(da, db, dc, &dbias);
         compare("matmul-bias", dc, biased, 1.0e-4, 1.0e-4);
-        tensor_ops::matmul_transposed(da, db, dc);
+        tensor_ops::matmul(da, db, dc);
 
         // Check every output against double accumulation, independently of CPU FP32 order.
         const Tensor result = dc.to_host();
@@ -109,9 +109,9 @@ void test_matmul(bool small_only) {
             }
         }
     }
-    DeviceTensor a({3, 0}), b({5, 0}), c({3, 5});
+    DeviceTensor a({3, 0}), b({0, 5}), c({3, 5});
     c.fill(9.0f);
-    tensor_ops::matmul_transposed(a, b, c);
+    tensor_ops::matmul(a, b, c);
     compare("matmul-zero-k", c, Tensor({3, 5}));
 }
 
@@ -283,14 +283,15 @@ void test_composed_mlp() {
     tensor_ops::add_inplace(expected, x);
     tensor_ops::layer_norm(expected, weight, bias, 1.0e-5f, expected);
 
-    auto dx = upload(x), dw1 = upload(w1), dw2 = upload(w2), dw3 = upload(w3);
+    auto dx = upload(x), dw1 = tensor_ops::transpose(upload(w1)),
+         dw2 = tensor_ops::transpose(upload(w2)), dw3 = tensor_ops::transpose(upload(w3));
     auto dw = upload(weight), db = upload(bias);
     DeviceTensor dg(gate.shape()), du(up.shape()), dy(x.shape());
-    tensor_ops::matmul_transposed(dx, dw1, dg);
+    tensor_ops::matmul(dx, dw1, dg);
     tensor_ops::silu(dg, dg);
-    tensor_ops::matmul_transposed(dx, dw3, du);
+    tensor_ops::matmul(dx, dw3, du);
     tensor_ops::mul(dg, du, dg);
-    tensor_ops::matmul_transposed(dg, dw2, dy);
+    tensor_ops::matmul(dg, dw2, dy);
     tensor_ops::add_inplace(dy, dx);
     tensor_ops::layer_norm(dy, dw, db, 1.0e-5f, dy);
     compare("composed-mlp-residual-norm", dy, expected);
@@ -304,14 +305,14 @@ void test_empty_and_invalid() {
     DeviceTensor x({0, 3}), w({3}), b({3}), y({0, 3});
     tensor_ops::add_bias_inplace(x, b);
     tensor_ops::layer_norm(x, w, b, 1.0e-5f, y);
-    DeviceTensor matrix({2, 3}), output({0, 2});
-    tensor_ops::matmul_transposed(x, matrix, output);
+    DeviceTensor matrix({3, 2}), output({0, 2});
+    tensor_ops::matmul(x, matrix, output);
     DeviceTensor q({0, 8}), k({0, 4});
     tensor_ops::apply_rope(q, k, 0, 2, 1, 4, 10000.0f);
 
     DeviceTensor a({2, 2}), good({2, 2}), wrong({3}), vector({2});
-    expect_invalid([&] { tensor_ops::matmul_transposed(a, good, a); });
-    expect_invalid([&] { tensor_ops::matmul_transposed(a, wrong, good); });
+    expect_invalid([&] { tensor_ops::matmul(a, good, a); });
+    expect_invalid([&] { tensor_ops::matmul(a, wrong, good); });
     expect_invalid([&] { tensor_ops::add_inplace(a, wrong); });
     expect_invalid([&] { tensor_ops::add_bias_inplace(a, wrong); });
     expect_invalid([&] { tensor_ops::mul(a, good, wrong); });
@@ -345,12 +346,11 @@ void test_grouped_matmul(int first_count = 0) {
         tensor_ops::matmul_transposed(input, weight, result);
         std::copy_n(result.data(), result.size(), expected.data() + offsets[e] * n);
     }
-    auto da = upload(a), dw = upload(weights);
+    auto da = upload(a), dw = tensor_ops::transpose(upload(weights));
     DeviceTensor out(expected.shape(), false);
-    DeviceIntBuffer dc(experts), dp(experts + 1);
-    check_cuda(cudaMemcpy(dc.data(), counts.data(), sizeof(counts), cudaMemcpyHostToDevice));
+    DeviceIntBuffer dp(experts + 1);
     check_cuda(cudaMemcpy(dp.data(), offsets.data(), sizeof(offsets), cudaMemcpyHostToDevice));
-    tensor_ops::grouped_matmul(da, dw, out, dc.data(), dp.data());
+    tensor_ops::grouped_matmul(da, dw, out, dp.data());
     compare("grouped-matmul", out, expected);
     Tensor gate = values({rows, n}, 149), up = values(gate.shape(), 151), fused(gate.shape());
     auto dg = upload(gate), du = upload(up);
@@ -375,7 +375,7 @@ void test_devices(int count) {
         check_cuda(cudaGetDevice(&current));
         require(current == 1, "GPU ops changed the caller's selected device");
     };
-    tensor_ops::matmul_transposed(a, b, c); check_restored();
+    tensor_ops::matmul(a, b, c); check_restored();
     tensor_ops::add_inplace(c, a); check_restored();
     tensor_ops::add_bias_inplace(c, bias); check_restored();
     tensor_ops::mul(a, b, c); check_restored();
@@ -386,7 +386,7 @@ void test_devices(int count) {
     check_cuda(cudaDeviceSynchronize());
     check_cuda(cudaSetDevice(1));
     DeviceTensor foreign({2, 2}), foreign_vector({2});
-    expect_invalid([&] { tensor_ops::matmul_transposed(a, foreign, c); });
+    expect_invalid([&] { tensor_ops::matmul(a, foreign, c); });
     expect_invalid([&] { tensor_ops::add_inplace(a, foreign); });
     expect_invalid([&] { tensor_ops::add_bias_inplace(a, foreign_vector); });
     expect_invalid([&] { tensor_ops::mul(a, foreign, c); });

@@ -349,115 +349,54 @@ int ops_device(std::initializer_list<const DeviceTensor*> tensors) {
     return device;
 }
 
-__device__ float warp_dot(const float* a, const float* b, std::size_t k) {
-    float sum = 0.0f;
-    for (std::size_t p = threadIdx.x % 32; p < k; p += 32)
-        sum = __fmaf_rn(a[p], b[p], sum);
-    #pragma unroll
-    for (unsigned int offset = 16; offset > 0; offset /= 2)
-        sum += __shfl_down_sync(0xffffffff, sum, offset);
-    return sum;
-}
-
-// A warp cooperatively evaluates one dot product with coalesced weight reads.
-__device__ void matmul_small(const float* a, const float* b, float* c,
-                            std::size_t m, std::size_t n, std::size_t k,
-                            const float* bias = nullptr) {
-    const unsigned int lane = threadIdx.x % 32;
-    const auto warp = static_cast<std::size_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
-    for (std::size_t item = warp; item < m * n; item += gridDim.x * (blockDim.x / 32)) {
-        const std::size_t row = item % m, col = item / m;
-        const float sum = warp_dot(a + row * k, b + col * k, k);
-        if (lane == 0) c[row * n + col] = bias ? __fadd_rn(sum, bias[col]) : sum;
+// Transpose the last two dimensions once when loading matrix weights.
+__global__ void transpose_kernel(const float* x, float* y, std::size_t rows,
+                                  std::size_t cols, std::size_t count) {
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const auto local = i % (rows * cols);
+        y[i] = x[i - local + (local % rows) * cols + local / rows];
     }
 }
 
-__global__ void grouped_small_kernel(const float* a, const float* b, float* c,
-                                      std::size_t m, std::size_t n, std::size_t k,
-                                      std::size_t experts, const int* offsets) {
-    const auto warp = static_cast<std::size_t>(blockIdx.x) * 4 + threadIdx.x / 32;
-    for (std::size_t item = warp; item < m * n; item += static_cast<std::size_t>(gridDim.x) * 4) {
-        const auto row = item % m, column = item / m;
+__device__ float4 load_four(const float* row, std::size_t column, std::size_t n) {
+    if (n % 4 == 0) return reinterpret_cast<const float4*>(row)[column / 4];
+    return make_float4(row[column], column + 1 < n ? row[column + 1] : 0.0f,
+        column + 2 < n ? row[column + 2] : 0.0f, column + 3 < n ? row[column + 3] : 0.0f);
+}
+
+// One thread computes four adjacent output columns of one row: A[M,K] * B[K,N].
+__global__ void matmul_kernel(const float* a, const float* b, float* c,
+                             std::size_t m, std::size_t n, std::size_t k,
+                             const float* bias, std::size_t experts = 0,
+                             const int* offsets = nullptr) {
+    const auto row = static_cast<std::size_t>(blockIdx.x);
+    const auto column = (static_cast<std::size_t>(blockIdx.y) * blockDim.y + threadIdx.y) * 4;
+    if (row >= m || column >= n) return;
+    if (offsets) {
         std::size_t expert = 0;
         while (expert + 1 < experts && row >= static_cast<std::size_t>(offsets[expert + 1])) ++expert;
-        const float sum = warp_dot(a + row * k, b + (expert * n + column) * k, k);
-        if (threadIdx.x % 32 == 0) c[row * n + column] = sum;
+        b += expert * k * n;
     }
-}
-
-__global__ void matmul_small_kernel(const float* a, const float* b, float* c,
-                                    std::size_t m, std::size_t n, std::size_t k,
-                                    const float* bias, const int* counts = nullptr,
-                                    const int* offsets = nullptr) {
-    if (counts) {
-        const auto expert = blockIdx.y;
-        m = static_cast<std::size_t>(counts[expert]);
-        if (m == 0) return;
-        a += static_cast<std::size_t>(offsets[expert]) * k;
-        c += static_cast<std::size_t>(offsets[expert]) * n;
-        b += static_cast<std::size_t>(expert) * n * k;
+    float4 sum = make_float4(0, 0, 0, 0);
+    for (std::size_t p = 0; p < k; ++p) {
+        const float av = a[row * k + p];
+        const float4 bv = load_four(b + p * n, column, n);
+        sum.x = __fmaf_rn(av, bv.x, sum.x);
+        sum.y = __fmaf_rn(av, bv.y, sum.y);
+        sum.z = __fmaf_rn(av, bv.z, sum.z);
+        sum.w = __fmaf_rn(av, bv.w, sum.w);
     }
-    matmul_small(a, b, c, m, n, k, bias);
-}
-
-// Each thread accumulates a 4x4 output tile using ordinary FP32 FMA.
-template <int TILE> __global__ __launch_bounds__((TILE / 4) * (TILE / 4))
-void matmul_fp32_kernel(const float* a, const float* b, float* c,
-                                     std::size_t m, std::size_t n, std::size_t k,
-                                     const int* counts, const int* offsets,
-                                     const float* bias) {
-    // Padding avoids bank conflicts; B is transposed only in shared memory.
-    __shared__ float shared_a[TILE][33], shared_b[32][TILE + 1];
-    constexpr unsigned int SIDE = TILE / 4, THREADS = SIDE * SIDE;
-    if (counts) {
-        const auto expert = blockIdx.y;
-        m = static_cast<std::size_t>(counts[expert]);
-        if (m == 0) return;
-        a += static_cast<std::size_t>(offsets[expert]) * k;
-        c += static_cast<std::size_t>(offsets[expert]) * n;
-        b += static_cast<std::size_t>(expert) * n * k;
+    if (bias) {
+        const float4 v = load_four(bias, column, n);
+        sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
     }
-    if (m <= 16) { matmul_small(a, b, c, m, n, k, bias); return; }
-    const auto columns = (n + TILE - 1) / TILE, tiles = ((m + TILE - 1) / TILE) * columns;
-    const unsigned int tid = threadIdx.x, thread_row = tid / SIDE, thread_col = tid % SIDE;
-    for (std::size_t tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
-        const auto row_base = (tile / columns) * TILE, col_base = (tile % columns) * TILE;
-        float sum[4][4] = {};
-        for (std::size_t p = 0; p < k; p += 32) {
-            for (unsigned int i = tid; i < TILE * 32; i += THREADS) {
-                const std::size_t row = i / 32, inner = p + i % 32;
-                const float av = row_base + row < m && inner < k ? a[(row_base + row) * k + inner] : 0.0f;
-                const float bv = col_base + row < n && inner < k ? b[(col_base + row) * k + inner] : 0.0f;
-                shared_a[row][i % 32] = av;
-                shared_b[i % 32][row] = bv;
-            }
-            __syncthreads();
-            #pragma unroll
-            for (unsigned int inner = 0; inner < 32; ++inner) {
-                float av[4], bv[4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    av[i] = shared_a[thread_row + i * SIDE][inner];
-                    bv[i] = shared_b[inner][thread_col + i * SIDE];
-                }
-                #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        sum[i][j] = __fmaf_rn(av[i], bv[j], sum[i][j]);
-            }
-            __syncthreads();
-        }
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const auto row = row_base + thread_row + i * SIDE;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const auto col = col_base + thread_col + j * SIDE;
-                if (row < m && col < n)
-                    c[row * n + col] = bias ? __fadd_rn(sum[i][j], bias[col]) : sum[i][j];
-            }
-        }
+    if (n % 4 == 0) reinterpret_cast<float4*>(c + row * n)[column / 4] = sum;
+    else {
+        c[row * n + column] = sum.x;
+        if (column + 1 < n) c[row * n + column + 1] = sum.y;
+        if (column + 2 < n) c[row * n + column + 2] = sum.z;
+        if (column + 3 < n) c[row * n + column + 3] = sum.w;
     }
 }
 
@@ -599,67 +538,54 @@ __global__ void rope_table_kernel(float* table, std::size_t count, std::size_t d
 
 namespace tensor_ops {
 
-void matmul_transposed(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c,
-                       const DeviceTensor* bias) {
+DeviceTensor transpose(const DeviceTensor& x) {
+    if (x.ndim() != 2 && x.ndim() != 3)
+        throw std::invalid_argument("GPU transpose expects a matrix or expert matrices");
+    auto shape = x.shape();
+    const auto rows = shape[shape.size() - 2], cols = shape.back();
+    std::swap(shape[shape.size() - 2], shape.back());
+    if (x.size() == 0) return DeviceTensor(shape, false);
+    TensorDeviceGuard guard(x.device());
+    DeviceTensor result(shape, false);
+    if (x.size()) {
+        transpose_kernel<<<ops_blocks(x.size()), OPS_THREADS>>>(x.data(), result.data(), rows, cols, x.size());
+        check_cuda_error(cudaGetLastError(), "GPU weight transpose");
+    }
+    return result;
+}
+
+void matmul(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c,
+            const DeviceTensor* bias) {
     if (a.ndim() != 2 || b.ndim() != 2 || c.ndim() != 2 ||
-        a.size(1) != b.size(1) || c.size(0) != a.size(0) || c.size(1) != b.size(0))
-        throw std::invalid_argument("GPU matmul_transposed shape mismatch");
-    if (bias && (bias->ndim() != 1 || bias->size() != b.size(0)))
+        a.size(1) != b.size(0) || c.size(0) != a.size(0) || c.size(1) != b.size(1))
+        throw std::invalid_argument("GPU matmul shape mismatch");
+    if (bias && (bias->ndim() != 1 || bias->size() != b.size(1)))
         throw std::invalid_argument("GPU matmul bias shape mismatch");
     const int device = ops_device({&a, &b, &c, bias});
     if (c.size() == 0) return;
     if (c.data() == a.data() || c.data() == b.data())
-        throw std::invalid_argument("GPU matmul_transposed output must not alias an input");
-    const auto m = a.size(0), n = b.size(0), k = a.size(1);
-    if (k == 0) {
-        c.zero();
-        if (bias) add_bias_inplace(c, *bias);
-        return;
-    }
+        throw std::invalid_argument("GPU matmul output must not alias an input");
     TensorDeviceGuard guard(device);
-    if (m <= 16) {
-        matmul_small_kernel<<<static_cast<unsigned int>((m * n + 3) / 4), 128>>>(
-            a.data(), b.data(), c.data(), m, n, k, bias ? bias->data() : nullptr);
-        check_cuda_error(cudaGetLastError(), "GPU small matmul kernel");
-        return;
-    }
-    const auto tile = m >= 64 ? 64 : 32;
-    const auto tiles = ((m + tile - 1) / tile) * ((n + tile - 1) / tile);
-    const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(tiles, 65535));
-    if (tile == 64)
-        matmul_fp32_kernel<64><<<blocks,256>>>(a.data(), b.data(), c.data(), m, n, k,
-                                               nullptr, nullptr, bias ? bias->data() : nullptr);
-    else
-        matmul_fp32_kernel<32><<<blocks,64>>>(a.data(), b.data(), c.data(), m, n, k,
-                                               nullptr, nullptr, bias ? bias->data() : nullptr);
-    check_cuda_error(cudaGetLastError(), "GPU matmul_transposed kernel");
+    const auto m = a.size(0), n = b.size(1), k = a.size(1);
+    const dim3 block(1, 32), grid(static_cast<unsigned int>(m), static_cast<unsigned int>((n + 127) / 128));
+    matmul_kernel<<<grid,block>>>(a.data(), b.data(), c.data(), m, n, k, bias ? bias->data() : nullptr);
+    check_cuda_error(cudaGetLastError(), "GPU row float4 matmul");
 }
 
 void grouped_matmul(const DeviceTensor& a, const DeviceTensor& weights, DeviceTensor& c,
-                    const int* counts, const int* offsets) {
-    if (a.ndim() != 2 || weights.ndim() != 3 || c.ndim() != 2 || !counts || !offsets ||
-        a.size(1) != weights.size(2) || c.size(0) != a.size(0) || c.size(1) != weights.size(1))
+                    const int* offsets) {
+    if (a.ndim() != 2 || weights.ndim() != 3 || c.ndim() != 2 || !offsets ||
+        a.size(1) != weights.size(1) || c.size(0) != a.size(0) || c.size(1) != weights.size(2))
         throw std::invalid_argument("GPU grouped matmul shape mismatch");
     const int device = ops_device({&a, &weights, &c});
     if (c.size() == 0) return;
+    if (c.data() == a.data() || c.data() == weights.data())
+        throw std::invalid_argument("GPU grouped matmul output must not alias an input");
     TensorDeviceGuard guard(device);
-    const auto m = a.size(0), n = weights.size(1), k = weights.size(2);
-    if (m <= weights.size(0) * 8) {
-        const auto blocks = static_cast<unsigned int>(std::min<std::size_t>((m * n + 3) / 4, 1024));
-        grouped_small_kernel<<<blocks,128>>>(a.data(), weights.data(), c.data(), m, n, k, weights.size(0), offsets);
-        check_cuda_error(cudaGetLastError(), "GPU grouped warp matmul kernel");
-        return;
-    }
-    const bool large = m >= weights.size(0) * 64;
-    const auto columns = (n + (large ? 63 : 31)) / (large ? 64 : 32);
-    const auto blocks = static_cast<unsigned int>(std::min<std::size_t>((n + 3) / 4,
-                                                   std::max<std::size_t>(64, columns * 4)));
-    const dim3 grid(blocks, static_cast<unsigned int>(weights.size(0)));
-    if (large)
-        matmul_fp32_kernel<64><<<grid,256>>>(a.data(), weights.data(), c.data(), m, n, k, counts, offsets, nullptr);
-    else
-        matmul_fp32_kernel<32><<<grid,64>>>(a.data(), weights.data(), c.data(), m, n, k, counts, offsets, nullptr);
-    check_cuda_error(cudaGetLastError(), "GPU grouped matmul kernel");
+    const auto m = a.size(0), n = weights.size(2), k = a.size(1);
+    const dim3 block(1, 32), grid(static_cast<unsigned int>(m), static_cast<unsigned int>((n + 127) / 128));
+    matmul_kernel<<<grid,block>>>(a.data(), weights.data(), c.data(), m, n, k, nullptr, weights.size(0), offsets);
+    check_cuda_error(cudaGetLastError(), "GPU grouped row float4 matmul");
 }
 
 void silu_mul_inplace(DeviceTensor& gate, const DeviceTensor& up) {
