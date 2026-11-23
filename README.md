@@ -6,7 +6,7 @@ Phi-tiny-MoE-instruct의 온라인 추론을 CUDA와 MPI로 최적화하는 프�
 
 - 2노드 × GPU 4장에 모델을 복제하는 8DP를 구현했다. GPU가 비면 중앙 큐에서 최대 32개 요청을 받아 바로 실행한다. GPU 8장 전체에서 최대 256개 요청을 동시에 처리한다.
 - `DeviceTensor`는 CUDA 메모리 소유권, CPU↔GPU/동일 GPU 내 복사, reshape, fill/zero를 지원한다.
-- GPU Embedding·Attention·MoE를 연결하고 보정 Tensor Core 행렬곱·grouped MoE·연산 결합·CUDA 메모리 풀을 적용했다. 가중치·KV cache는 FP32로 유지한다.
+- GPU Embedding·Attention·MoE를 연결하고 FP32 GEMM·grouped MoE·연산 결합·CUDA 메모리 풀을 적용했다. 가중치·KV cache는 FP32로 유지한다.
 - 기본 배칭·FP32 KV cache·요청 간 prefix cache와 MPI 요청 분배를 구현했다. 부하·priority 기반 배치 정책은 아직 구현하지 않았다.
 - FP32 가중치 약 14GiB, 입력 길이 6~32토큰, 최대 생성 길이 8토큰.
 
@@ -149,7 +149,7 @@ Prefill에서 32개 레이어의 K/V를 GPU에 저장하고 첫 출력 토큰을
 
 배치마다 각 레이어에 K/V 텐서와 공용 RoPE 테이블 포인터를 담은 `KVCache`를 할당하고 배치 종료 시 해제한다. 각 텐서는 `[batch * capacity, 512]` FP32이며 `capacity = 최대 입력 길이 + 출력 한도 - 1`이다. 제공 입력의 최대 길이 32와 출력 한도 8에서는 요청당 최대 39토큰, 모든 레이어의 K/V 합계 4.875MiB를 예약한다. 실행 중인 배치에 새 요청을 추가하지 않는다. EOS 요청은 출력 생성을 중단하되 캐시 슬롯을 고정하려고 해당 행의 계산은 배치가 끝날 때까지 유지한다. 요청 사이에서는 아래 prefix cache를 통해 앞부분의 K/V를 재사용한다.
 
-별도 Fast/Reference 실행 모드는 없다. 작은 행렬은 warp 내적으로, 큰 행렬은 크기에 따라 32×32 또는 64×64 Tensor Core 타일로 계산한다. FP32 값을 두 TF32 성분으로 나누고 네 교차항을 FP32에 누적해 단순 TF32의 정밀도 손실을 보정한다. 병렬 reduction과 FMA 때문에 이전 기준 구현과 비트 단위로 같지는 않으며 정확도는 제공된 전체 토큰·logits validation으로 판정한다. 실행 코드는 과제에서 수정 가능한 원본 파일에만 두고, 테스트만 `tests/`에 별도로 둔다.
+별도 Fast/Reference 실행 모드는 없다. 행렬곱은 모두 일반 FP32 FMA를 사용하며 Tensor Core·TF32 보정은 제거했다. 작은 행렬은 기존 warp 내적을 사용하고, 큰 행렬은 32×32 또는 64×64 공유 메모리 타일과 스레드당 4×4 레지스터 누적을 사용하는 `matmul_fp32_kernel`로 계산한다. K축은 32개씩 읽고 계산하며, 일반 projection과 grouped expert가 같은 구현을 사용한다. 공유 메모리에는 bank conflict 방지용 한 칸 padding을 둔다. 병렬 reduction과 FMA 때문에 이전 기준 구현과 비트 단위로 같지는 않으며 정확도는 제공된 전체 토큰·logits validation으로 판정한다. 실행 코드는 과제에서 수정 가능한 원본 파일에만 두고, 테스트만 `tests/`에 별도로 둔다.
 
 ```bash
 make
@@ -204,7 +204,7 @@ OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=
   ./obj/batch_latency_test obj/batch_latency_optimized.csv
 ```
 
-### 단일 GPU 커널 최적화 결과
+### 단일 GPU 커널 최적화 결과 — 이전 Tensor Core 버전
 
 같은 RTX 3090 1장·입력 32토큰·출력 8토큰·배치별 워밍업 1회 후 3회 평균으로 비교했다. 모든 측정에서 생성된 8토큰이 제공 정답과 같았다. 모델 로딩과 온라인 큐 대기는 제외하며 KV 할당·GPU 연산·CPU argmax·logits 복사·KV 해제를 포함한다.
 
@@ -219,7 +219,7 @@ OMP_NUM_THREADS=2 UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=
 | 64 | 3.815975 | 1.551935 | 2.46× | 41.239 |
 | 128 | 6.119980 | 2.452230 | 2.50× | 52.197 |
 
-최적화 전 프로파일의 GPU 커널 시간 중 행렬곱 비중은 배치 1에서 86.1%, 배치 32에서 91.2%였다. 큰 레지스터 타일을 모든 작은 행렬에 적용한 초기 실험은 오히려 느려져 제거했다. TF32 성분을 세 개로 늘린 보정은 불일치를 줄이지 못하고 지연이 늘어 채택하지 않았다. 대신 router 점수의 기준 누적 순서를 유지해 정확도 여유를 확보했다. 최종 경로는 작은 행렬의 warp 내적·큰 행렬의 보정 Tensor Core, GPU 내부 MoE 작업 분배, QKV·RoPE·KV 저장 결합, bias·SiLU 결합과 메모리 풀을 사용한다.
+최적화 전 프로파일의 GPU 커널 시간 중 행렬곱 비중은 배치 1에서 86.1%, 배치 32에서 91.2%였다. 큰 레지스터 타일을 모든 작은 행렬에 적용한 초기 실험은 오히려 느려져 제거했다. TF32 성분을 세 개로 늘린 보정은 불일치를 줄이지 못하고 지연이 늘어 채택하지 않았다. 대신 router 점수의 기준 누적 순서를 유지해 정확도 여유를 확보했다. 당시 경로는 작은 행렬의 warp 내적·큰 행렬의 보정 Tensor Core, GPU 내부 MoE 작업 분배, QKV·RoPE·KV 저장 결합, bias·SiLU 결합과 메모리 풀을 사용한다.
 
 최적화 후 전체 모델 검증은 GPU 1장·최대 dequeue 배치 8·1024개 요청으로 seed 42~46을 각각 실행했다. 불일치 허용치는 실행당 5개이며 모두 통과했다. 병렬 연산 때문에 기준 구현과 비트 단위로 같지는 않다. 아래 온라인 E2E는 큐 대기를 포함하므로 위 고정 배치 실행시간과 구분한다.
 
@@ -298,7 +298,7 @@ srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:2 \
 
 `Tensor`와 `DeviceTensor`의 기본 연산은 같은 `tensor_ops` 함수 이름을 사용한다. 인자 타입에 따라 CPU/GPU 구현이 선택된다. GPU 함수는 출력 텐서를 미리 할당해서 전달하며, 비어 있지 않은 모든 인자가 같은 GPU에 있어야 한다. 중간 CPU 복사 없이 기본 CUDA stream에 작업을 등록한다.
 
-- `matmul_transposed`: 작은 행렬은 warp 병렬 내적, 큰 행렬은 FP32 보정 Tensor Core 타일을 사용한다. 선택 bias를 마지막 저장에 결합한다. 출력과 입력은 서로 달라야 한다.
+- `matmul_transposed`: 작은 행렬은 FP32 warp 병렬 내적, 큰 행렬은 FP32 공유 메모리·레지스터 타일 GEMM을 사용한다. 선택 bias를 마지막 저장에 결합한다. 출력과 입력은 서로 달라야 한다.
 - `grouped_matmul`: expert별 GPU 개수·offset과 `[experts,N,K]` 가중치로 묶인 행렬곱을 실행한다. 작은 expert 작업은 공용 warp 작업 목록으로 분배한다.
 - `silu_mul_inplace`: SiLU와 up projection의 원소별 곱을 한 커널로 처리한다.
 - `add_inplace`, `add_bias_inplace`, `mul`, `silu`: 원소별 커널. `mul(a,b,a)`와 `silu(x,x)`를 지원한다. SiLU의 exp는 CPU 기준 구현과 같이 double로 계산한 뒤 float로 변환한다.
@@ -321,7 +321,42 @@ OMP_NUM_THREADS=4 srun --partition=mc --nodes=1 --ntasks=1 --cpus-per-task=4 \
 
 기본 테스트는 실제 모델 차원의 행렬곱을 모든 출력 원소의 독립 double 누적으로 검사하고, 32/64 타일 경계와 grouped expert의 빈 그룹·불균일 크기, bias 결합·RoPE 테이블, 제자리 연산, 빈 텐서와 잘못된 입력, RoPE 시작 위치, MLP→residual→LayerNorm 연속 실행, 다른 GPU의 잘못된 인자와 GPU 선택 복원을 검사한다. Racecheck에서는 큰 행렬곱을 제외하고 같은 커널의 타일 경계와 공유 메모리 동기화를 검사한다.
 
-## 배치 32 Nsight Systems 프로파일
+## FP32 GEMM 전환
+
+모든 행렬곱에서 Tensor Core·TF32 분해·4항 MMA 보정을 제거했다. 큰 행렬은 `matmul_fp32_kernel<32/64>`가 일반 FP32 `__fmaf_rn`으로 계산한다. 각 블록이 공유 메모리에 K축 32개씩 읽고, 스레드마다 4×4 결과를 레지스터에 누적한 뒤 출력한다. 공유 메모리의 한 칸 padding으로 bank conflict를 피한다. 별도 Tensor Core 모드나 fallback 버전은 남기지 않았다. 기존 작은 행렬·작은 expert의 FP32 warp 내적과 정확한 누적 순서를 유지하는 router는 그대로 사용한다.
+
+```text
+출력 타일마다:
+    스레드별 sum[4][4] = 0
+    K축을 32개씩 순회:
+        A·B 타일을 공유 메모리에 읽기 → 동기화
+        FP32 FMA로 sum 누적 → 동기화
+    sum과 선택 bias를 출력에 저장
+```
+
+변경한 실행 코드는 기존 `src/tensor.cu`뿐이다. GPU당 최대 배치 32, KV·첫 토큰 cache, 8DP 분배 정책은 유지했다. 사용자 지침 "코드는 항상 간결하게. 필요이상의 코드 복잡도 증가를 하지 말것"은 프로젝트 `AGENTS.md`에 지속 지침으로 저장했다.
+
+컴파일된 `tensor.o`의 SASS에서 Tensor Core 명령(HMMA·IMMA·DMMA·MMA)이 0개이고 FP32 FFMA가 존재함을 확인했다. 기존 device ops 테스트의 CPU·독립 double 참조 비교, bias·타일 경계·불균일/빈 expert 검사를 통과했다. 전체 memcheck 오류·누수 0건, racecheck의 작은 행렬 및 grouped 타일 경계 검사도 오류·경고 0건이었다. 일반 행렬곱의 최대 CPU/GPU 절대 오차는 `1.09673e-5`, grouped는 `1.90735e-6`이었다.
+
+같은 b1의 RTX 3090에서 입력 32·출력 8·고정 배치 32를 워밍업 1회 후 3회씩 순차 비교했다. 프로파일러 없는 E2E로 모델 로딩·정답 검사·온라인 큐 대기를 제외하며, 캐시 할당·계산·CPU argmax·logits 복사·캐시 해제를 포함한다. 모든 생성 토큰이 제공 정답과 같았다.
+
+| 구현 | 고정 배치 E2E 평균(초) | 3회 최소~최대(초) |
+|---|---:|---:|
+| 이전 4항 TF32 Tensor Core | 0.845322 | 0.839749~0.848164 |
+| 일반 FP32 GEMM | 0.812788 | 0.805667~0.818671 |
+
+이번 비교의 고정 배치 E2E는 약 3.8% 감소했다. GPU 이론 피크가 아닌 실제 배치 실행 시간이며, 현재 FP32 구현은 기본 공유 메모리·레지스터 타일 구조다.
+
+8DP 전체 검증은 b1·b7의 GPU 8장·1024개 요청·최대 배치 32·출력 최대 8토큰으로 seed 42·43 두 개만 각각 1회 실행했다. 모델은 매번 새로 로딩했고 warm-up 없이 측정했다. 전체 처리 시간은 모델 로딩·검증·저장을 제외하고, 온라인 E2E에는 큐 대기가 포함된다.
+
+| Seed | 불일치/1024 | 전체 처리(초) | 가중 E2E(초) | 채점 E2E(초) |
+|---:|---:|---:|---:|---:|
+| 42 | 0 | 3.878410 | 1.637773 | 1.637773 |
+| 43 | 1 | 3.772878 | 1.581577 | 1.597393 |
+
+두 seed 모두 허용치 5개 이내로 통과했다. 평균 가중 E2E는 1.609675초, 패널티 포함 평균 채점 E2E는 1.617583초였다. 위 연산 검사·sanitizer·변경 전후 고정 배치·두 seed 검증은 한 Slurm 배정 안에서 순차 실행했다. 시간 옵션은 지정하지 않았고 배정은 종료 후 반환했다. 원시 로그와 CSV는 `obj/fp32-*`, `obj/before-fp32-b32.*`에 저장했다. 아래 Tensor Core Nsight 표는 교체 전 버전의 기록이다.
+
+## 배치 32 Nsight Systems 프로파일 — 이전 Tensor Core 버전
 
 RTX 3090 1장·MPI rank 1개·고정 배치 32·입력 32토큰·출력 8토큰을 측정했다. 실제 제공 입력 중 길이 32인 38개에서 파일 순서대로 앞 32개를 사용했다. 워밍업 1회 후 3회 측정했으며 모두 생성 토큰 정답 검사를 통과했다. 모델 로딩·워밍업·온라인 큐 대기·검증 시간은 제외한다. 요청 간 첫 토큰 cache가 채워져 prefill에서 실제 계산하는 길이는 31토큰이고, 그 뒤 1토큰 decode를 7번 실행한다. 8DP 온라인 전체 실행의 MPI·큐·다중 GPU 경합을 측정한 결과는 아니다.
 
@@ -331,9 +366,9 @@ RTX 3090 1장·MPI rank 1개·고정 배치 32·입력 32토큰·출력 8토큰�
 
 | GPU 커널 | 호출/배치 | GPU 합계(ms/배치) | 평균(µs/호출) | 커널 시간 비중 |
 |---|---:|---:|---:|---:|
-| `matmul_tensor_kernel<` | 160 | 369.511 | 2309.444 | 45.71% |
+| `matmul_tensor_kernel<64>` | 160 | 369.511 | 2309.444 | 45.71% |
 | `grouped_small_kernel` | 672 | 232.574 | 346.093 | 28.77% |
-| `matmul_tensor_kernel<` | 456 | 117.198 | 257.013 | 14.50% |
+| `matmul_tensor_kernel<32>` | 456 | 117.198 | 257.013 | 14.50% |
 | `router_scores_kernel` | 256 | 44.428 | 173.547 | 5.50% |
 | `attention_kernel` | 256 | 19.227 | 75.107 | 2.38% |
 | `layer_norm_kernel` | 520 | 7.839 | 15.074 | 0.97% |

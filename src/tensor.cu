@@ -1,7 +1,6 @@
 #include "tensor.h"
 #include "config.h"
 #include <cuda_runtime.h>
-#include <mma.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -401,16 +400,15 @@ __global__ void matmul_small_kernel(const float* a, const float* b, float* c,
     matmul_small(a, b, c, m, n, k, bias);
 }
 
-// Split FP32 into two TF32 components and accumulate all four cross products.
-template <int TILE> __global__ __launch_bounds__((TILE / 16) * (TILE / 16) * 32, 2)
-void matmul_tensor_kernel(const float* a, const float* b, float* c,
+// Each thread accumulates a 4x4 output tile using ordinary FP32 FMA.
+template <int TILE> __global__ __launch_bounds__((TILE / 4) * (TILE / 4))
+void matmul_fp32_kernel(const float* a, const float* b, float* c,
                                      std::size_t m, std::size_t n, std::size_t k,
                                      const int* counts, const int* offsets,
                                      const float* bias) {
-    using namespace nvcuda;
-    __shared__ __align__(32) float shared_a[TILE][32], shared_b[TILE][32];
-    __shared__ __align__(32) float output[TILE][TILE];
-    constexpr unsigned int THREADS = (TILE / 16) * (TILE / 16) * 32;
+    // Padding avoids bank conflicts; B is transposed only in shared memory.
+    __shared__ float shared_a[TILE][33], shared_b[32][TILE + 1];
+    constexpr unsigned int SIDE = TILE / 4, THREADS = SIDE * SIDE;
     if (counts) {
         const auto expert = blockIdx.y;
         m = static_cast<std::size_t>(counts[expert]);
@@ -421,58 +419,45 @@ void matmul_tensor_kernel(const float* a, const float* b, float* c,
     }
     if (m <= 16) { matmul_small(a, b, c, m, n, k, bias); return; }
     const auto columns = (n + TILE - 1) / TILE, tiles = ((m + TILE - 1) / TILE) * columns;
-    const unsigned int tid = threadIdx.x, warp = tid / 32;
+    const unsigned int tid = threadIdx.x, thread_row = tid / SIDE, thread_col = tid % SIDE;
     for (std::size_t tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
         const auto row_base = (tile / columns) * TILE, col_base = (tile % columns) * TILE;
-        wmma::fragment<wmma::accumulator,16,16,8,float> high, low;
-        wmma::fill_fragment(high, 0.0f); wmma::fill_fragment(low, 0.0f);
+        float sum[4][4] = {};
         for (std::size_t p = 0; p < k; p += 32) {
             for (unsigned int i = tid; i < TILE * 32; i += THREADS) {
                 const std::size_t row = i / 32, inner = p + i % 32;
                 const float av = row_base + row < m && inner < k ? a[(row_base + row) * k + inner] : 0.0f;
                 const float bv = col_base + row < n && inner < k ? b[(col_base + row) * k + inner] : 0.0f;
                 shared_a[row][i % 32] = av;
-                shared_b[row][i % 32] = bv;
+                shared_b[i % 32][row] = bv;
             }
             __syncthreads();
             #pragma unroll
-            for (unsigned int inner = 0; inner < 32; inner += 8) {
-                wmma::fragment<wmma::matrix_a,16,16,8,wmma::precision::tf32,wmma::row_major> a_high, a_low;
-                wmma::fragment<wmma::matrix_b,16,16,8,wmma::precision::tf32,wmma::col_major> b_high, b_low;
-                wmma::load_matrix_sync(a_high, &shared_a[(warp / (TILE / 16)) * 16][inner], 32);
-                wmma::load_matrix_sync(b_high, &shared_b[(warp % (TILE / 16)) * 16][inner], 32);
+            for (unsigned int inner = 0; inner < 32; ++inner) {
+                float av[4], bv[4];
                 #pragma unroll
-                for (int i = 0; i < a_high.num_elements; ++i) {
-                    const float value = a_high.x[i];
-                    a_high.x[i] = wmma::__float_to_tf32(value);
-                    const float residual = __fsub_rn(value, a_high.x[i]);
-                    a_low.x[i] = wmma::__float_to_tf32(residual);
+                for (int i = 0; i < 4; ++i) {
+                    av[i] = shared_a[thread_row + i * SIDE][inner];
+                    bv[i] = shared_b[inner][thread_col + i * SIDE];
                 }
                 #pragma unroll
-                for (int i = 0; i < b_high.num_elements; ++i) {
-                    const float value = b_high.x[i];
-                    b_high.x[i] = wmma::__float_to_tf32(value);
-                    const float residual = __fsub_rn(value, b_high.x[i]);
-                    b_low.x[i] = wmma::__float_to_tf32(residual);
-                }
-                wmma::mma_sync(high, a_high, b_high, high);
-                wmma::mma_sync(low, a_high, b_low, low);
-                wmma::mma_sync(low, a_low, b_high, low);
-                wmma::mma_sync(low, a_low, b_low, low);
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        sum[i][j] = __fmaf_rn(av[i], bv[j], sum[i][j]);
             }
             __syncthreads();
         }
-        for (int i = 0; i < high.num_elements; ++i) high.x[i] += low.x[i];
-        wmma::store_matrix_sync(&output[(warp / (TILE / 16)) * 16][(warp % (TILE / 16)) * 16], high, TILE, wmma::mem_row_major);
-        __syncthreads();
-        for (unsigned int i = tid; i < TILE * TILE; i += THREADS) {
-            const auto row = row_base + i / TILE, col = col_base + i % TILE;
-            if (row < m && col < n) {
-                const float value = output[i / TILE][i % TILE];
-                c[row * n + col] = bias ? __fadd_rn(value, bias[col]) : value;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const auto row = row_base + thread_row + i * SIDE;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const auto col = col_base + thread_col + j * SIDE;
+                if (row < m && col < n)
+                    c[row * n + col] = bias ? __fadd_rn(sum[i][j], bias[col]) : sum[i][j];
             }
         }
-        __syncthreads();
     }
 }
 
@@ -642,10 +627,10 @@ void matmul_transposed(const DeviceTensor& a, const DeviceTensor& b, DeviceTenso
     const auto tiles = ((m + tile - 1) / tile) * ((n + tile - 1) / tile);
     const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(tiles, 65535));
     if (tile == 64)
-        matmul_tensor_kernel<64><<<blocks,512>>>(a.data(), b.data(), c.data(), m, n, k,
+        matmul_fp32_kernel<64><<<blocks,256>>>(a.data(), b.data(), c.data(), m, n, k,
                                                nullptr, nullptr, bias ? bias->data() : nullptr);
     else
-        matmul_tensor_kernel<32><<<blocks,128>>>(a.data(), b.data(), c.data(), m, n, k,
+        matmul_fp32_kernel<32><<<blocks,64>>>(a.data(), b.data(), c.data(), m, n, k,
                                                nullptr, nullptr, bias ? bias->data() : nullptr);
     check_cuda_error(cudaGetLastError(), "GPU matmul_transposed kernel");
 }
@@ -671,9 +656,9 @@ void grouped_matmul(const DeviceTensor& a, const DeviceTensor& weights, DeviceTe
                                                    std::max<std::size_t>(64, columns * 4)));
     const dim3 grid(blocks, static_cast<unsigned int>(weights.size(0)));
     if (large)
-        matmul_tensor_kernel<64><<<grid,512>>>(a.data(), weights.data(), c.data(), m, n, k, counts, offsets, nullptr);
+        matmul_fp32_kernel<64><<<grid,256>>>(a.data(), weights.data(), c.data(), m, n, k, counts, offsets, nullptr);
     else
-        matmul_tensor_kernel<32><<<grid,128>>>(a.data(), weights.data(), c.data(), m, n, k, counts, offsets, nullptr);
+        matmul_fp32_kernel<32><<<grid,64>>>(a.data(), weights.data(), c.data(), m, n, k, counts, offsets, nullptr);
     check_cuda_error(cudaGetLastError(), "GPU grouped matmul kernel");
 }
 
