@@ -365,12 +365,16 @@ __device__ float4 load_four(const float* row, std::size_t column, std::size_t n)
         column + 2 < n ? row[column + 2] : 0.0f, column + 3 < n ? row[column + 3] : 0.0f);
 }
 
+// Shared launch dimensions for ordinary and grouped GEMM.
+constexpr unsigned int bx = 4, by = 32;
+static_assert(bx > 0 && by > 0 && bx * by <= 1024, "Invalid GEMM block size");
+
 // One thread computes four adjacent output columns of one row: A[M,K] * B[K,N].
 __global__ void matmul_kernel(const float* a, const float* b, float* c,
                              std::size_t m, std::size_t n, std::size_t k,
                              const float* bias, std::size_t experts = 0,
                              const int* offsets = nullptr) {
-    const auto row = static_cast<std::size_t>(blockIdx.x);
+    const auto row = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto column = (static_cast<std::size_t>(blockIdx.y) * blockDim.y + threadIdx.y) * 4;
     if (row >= m || column >= n) return;
     if (offsets) {
@@ -567,7 +571,9 @@ void matmul(const DeviceTensor& a, const DeviceTensor& b, DeviceTensor& c,
         throw std::invalid_argument("GPU matmul output must not alias an input");
     TensorDeviceGuard guard(device);
     const auto m = a.size(0), n = b.size(1), k = a.size(1);
-    const dim3 block(1, 32), grid(static_cast<unsigned int>(m), static_cast<unsigned int>((n + 127) / 128));
+    const dim3 block(bx, by);
+    const dim3 grid(static_cast<unsigned int>((m + bx - 1) / bx),
+                    static_cast<unsigned int>((n + 4 * by - 1) / (4 * by)));
     matmul_kernel<<<grid,block>>>(a.data(), b.data(), c.data(), m, n, k, bias ? bias->data() : nullptr);
     check_cuda_error(cudaGetLastError(), "GPU row float4 matmul");
 }
@@ -583,7 +589,9 @@ void grouped_matmul(const DeviceTensor& a, const DeviceTensor& weights, DeviceTe
         throw std::invalid_argument("GPU grouped matmul output must not alias an input");
     TensorDeviceGuard guard(device);
     const auto m = a.size(0), n = weights.size(2), k = a.size(1);
-    const dim3 block(1, 32), grid(static_cast<unsigned int>(m), static_cast<unsigned int>((n + 127) / 128));
+    const dim3 block(bx, by);
+    const dim3 grid(static_cast<unsigned int>((m + bx - 1) / bx),
+                    static_cast<unsigned int>((n + 4 * by - 1) / (4 * by)));
     matmul_kernel<<<grid,block>>>(a.data(), weights.data(), c.data(), m, n, k, nullptr, weights.size(0), offsets);
     check_cuda_error(cudaGetLastError(), "GPU grouped row float4 matmul");
 }
