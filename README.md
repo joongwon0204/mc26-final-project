@@ -676,6 +676,32 @@ Grouped GEMM은 GPU offsets에서 expert별 블록 수를 계산해 한 블록�
 
 Slurm 작업은 동시에 하나만 유지했다. 단일 노드 고정 배치 탐색을 끝내고 반환한 뒤 2노드 온라인 검증을 실행했으며 시간 옵션은 지정하지 않았다. 실제 GPU에서 1024스레드 조합은 실행하지 않았다. 상세 결과는 `obj/extended-grid-summary.csv`, `obj/extended-grid-results.json`, `obj/extended-grid-selection.json`, 로그는 `obj/extended-grid-*`에 있다.
 
+## GPU별 배치·잔여 큐 기록
+
+계측 도구는 `tests/trace_dispatch.py`다. `python3 tests/trace_dispatch.py build`로 `src/model.cu`, `src/online_env.cpp`의 테스트용 복사본을 `obj/dispatch-trace/`에 생성해 빌드한다. 제출용 원본 파일과 `main`은 변경하지 않는다. 행렬곱은 4행 × 4열·`bx=8,by=32,bk=32`, GPU당 최대 배치 32를 유지한다.
+
+배치 할당은 rank 0의 작업자 스레드에서 관측한다. 작업자 ID는 요청을 처리할 MPI rank, 즉 전역 GPU 번호 0~7이다. 각 rank의 실제 hostname·local GPU 번호도 모델 초기화 중 기록한다. `RequestQueue::dequeue`가 큐 mutex를 잡은 상태에서 요청을 꺼낸 직후 `(시각, GPU, 가져간 수, 남은 수)`를 메모리에 보관하고, 모든 작업자가 끝난 뒤 CSV로 저장한다. 따라서 다른 GPU의 dequeue나 새 요청 도착이 두 수 사이에 끼어들지 않는다.
+
+`time_s`는 해당 시드의 온라인 요청 시간 원점부터 큐에서 배치를 가져간 시각이다. 원격 GPU는 이후 MPI 전송을 거치므로 CUDA 커널 시작 시각과는 다르다. `queue_after`는 이미 도착해서 CPU 대기 큐에 남은 요청만 세며, 아직 도착하지 않은 요청과 GPU에서 처리 중인 요청은 포함하지 않는다. `queue_before=배치 크기+queue_after`다.
+
+한 Slurm 배정의 2노드 × 4GPU에서 seed 42~46을 순차 실행한다. 각 실행은 `-n 1024 --seed N -v -o /dev/null`이고 warm-up은 사용하지 않는다. MPI 환경변수 `MC_DISPATCH_TRACE`로 `obj/dispatch-trace/seedN.csv`를 지정해 계측용 `obj/dispatch-trace/main`을 실행한다. 실행 후 `python3 tests/trace_dispatch.py summarize`로 검증·집계한다.
+
+보관 파일은 `tests/dispatch_trace_results/dispatches.csv`(5시드의 모든 배치 이벤트), `per_gpu_summary.csv`(시드·GPU별 집계), `summary.csv`(시드별 집계)다. 개별 시드 원본 CSV·실행 로그와 동일한 집계 파일은 `obj/dispatch-trace/`에도 있다. 모든 이벤트의 배치 상한·큐 크기·시각 순서, 시드별 요청 합계 1024와 GPU 8개의 실제 배치를 검사한다.
+
+본 기록의 모델 코드는 `af44697`이며 실행 설정은 위와 같다. 실제 기록은 다음과 같다. 큐 최댓값은 가져간 직후의 `queue_after`이고 가중 E2E 단위는 초다.
+
+| Seed | 배치 실행 수 | 평균 가져간 요청 | 배치 32 횟수 | 최대 잔여 큐 | 가중 E2E |
+|---:|---:|---:|---:|---:|---:|
+| 42 | 43 | 23.814 | 29 | 503 | 1.219178 |
+| 43 | 40 | 25.600 | 31 | 472 | 1.093865 |
+| 44 | 40 | 25.600 | 31 | 472 | 1.153633 |
+| 45 | 42 | 24.381 | 30 | 503 | 1.220607 |
+| 46 | 40 | 25.600 | 31 | 472 | 1.134490 |
+
+총 205개 이벤트·5120개 요청을 기록했고, GPU별 요약은 5시드 × 8GPU = 40행이다. 각 시드에서 첫 8번의 배정은 서로 다른 GPU에 요청 1개씩 전달했다. 전체 요청 중 4864개(95%)가 배치 32에 포함됐다. 다섯 시드 모두 정답 불일치 0/1024였다. 모든 큐 스냅샷은 동일 mutex 안에서 기록됐고 요청 수·배치 상한·큐 변화·GPU 매핑 검사를 통과했다.
+
+예를 들어 seed 42에서 GPU rank 5(b7의 GPU 1)는 0.338614115초에 32개를 가져가고 58개를 남겼다. 다음 이벤트에서 GPU rank 0(b1의 GPU 0)는 0.341248567초에 32개를 가져가고 26개를 남겼다. 이벤트별 원자료는 [dispatches.csv](tests/dispatch_trace_results/dispatches.csv), GPU별 요약은 [per_gpu_summary.csv](tests/dispatch_trace_results/per_gpu_summary.csv), 시드별 요약은 [summary.csv](tests/dispatch_trace_results/summary.csv)에 보관한다.
+
 ## 과제 제약
 
 - x86 intrinsics, Pthread, OpenMP, MPI, CUDA 사용 가능. cuBLAS·cuDNN 등 외부 연산 라이브러리는 사용 불가.
