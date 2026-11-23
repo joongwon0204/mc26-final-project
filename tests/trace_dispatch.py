@@ -21,8 +21,8 @@ def replace_once(source, old, new):
     return source.replace(old, new, 1)
 
 
-def build():
-    OUT.mkdir(parents=True, exist_ok=True)
+def build(out=OUT, instrument=None):
+    out.mkdir(parents=True, exist_ok=True)
     subprocess.run(["make", "-j4"], cwd=ROOT, check=True)
     model = (ROOT / "src/model.cu").read_text()
     model = "void dispatch_trace_set_gpu(int);\nvoid dispatch_trace_write();\n" + model
@@ -72,21 +72,24 @@ void dispatch_trace_write() {
 
 std::size_t online_pending_requests()''')
 
+    if instrument:
+        model, env = instrument(model, env)
+
     mpi_flags = shlex.split(subprocess.check_output(["mpicc", "--showme:compile"], text=True))
     flags = ["-std=c++17", "-O3", "-arch=sm_86", "-Xcompiler=-Wall", "-Xcompiler=-Wextra",
              "-Xcompiler=-march=native", "-Xcompiler=-fopenmp", "-Xcompiler=-pthread",
              "-I/usr/local/cuda/include", "-Iinclude", *mpi_flags]
     for name, source in [("model", model), ("online_env", env)]:
-        path = OUT / (name + ".cu")
+        path = out / (name + ".cu")
         path.write_text(source)
         subprocess.run(["/usr/local/cuda/bin/nvcc", *flags, "-c", str(path),
-                        "-o", str(OUT / (name + ".o"))], cwd=ROOT, check=True)
-    objects = ["obj/main.o", str(OUT / "model.o"), str(OUT / "online_env.o"),
+                        "-o", str(out / (name + ".o"))], cwd=ROOT, check=True)
+    objects = ["obj/main.o", str(out / "model.o"), str(out / "online_env.o"),
                "obj/layer.o", "obj/tensor.o", "obj/model_loader.o"]
     subprocess.run(["mpicxx", "-std=c++17", "-O3", "-fopenmp", "-pthread", *objects,
                     "-L/usr/local/cuda/lib64", "-Wl,-rpath,/usr/local/cuda/lib64", "-lcudart",
-                    "-o", str(OUT / "main")], cwd=ROOT, check=True)
-    print("Built", OUT / "main", flush=True)
+                    "-o", str(out / "main")], cwd=ROOT, check=True)
+    print("Built", out / "main", flush=True)
 
 
 def write_csv(path, rows):

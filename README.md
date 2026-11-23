@@ -702,6 +702,49 @@ Slurm 작업은 동시에 하나만 유지했다. 단일 노드 고정 배치 �
 
 예를 들어 seed 42에서 GPU rank 5(b7의 GPU 1)는 0.338614115초에 32개를 가져가고 58개를 남겼다. 다음 이벤트에서 GPU rank 0(b1의 GPU 0)는 0.341248567초에 32개를 가져가고 26개를 남겼다. 이벤트별 원자료는 [dispatches.csv](tests/dispatch_trace_results/dispatches.csv), GPU별 요약은 [per_gpu_summary.csv](tests/dispatch_trace_results/per_gpu_summary.csv), 시드별 요약은 [summary.csv](tests/dispatch_trace_results/summary.csv)에 보관한다.
 
+## 요청별 큐 대기·배치 처리 시간 프로파일
+
+`tests/profile_request_latency.py`는 앞의 테스트용 계측 빌드를 재사용한다. `python3 tests/profile_request_latency.py build`로 `obj/request-latency/main`을 만들고, 배치 상한 32·기존 8DP 정책을 유지한 채 seed 42~46, 각 1024개 요청을 순차 실행한다. `MC_DISPATCH_TRACE`는 `obj/request-latency/seedN.csv`로 설정한다. 실행 뒤 `python3 tests/profile_request_latency.py summarize`로 요청·배치 기록을 연결한다. 제출용 원본은 수정하지 않는다.
+
+요청 시각은 rank 0의 같은 steady clock으로 기록한다. `planned_s`는 예정 도착, `release_s`는 실제 큐 진입, `dequeue_s`는 배치로 가져간 시각, `completion_s`는 채점과 동일한 결과 제출 호출 시각이다. 모델의 실제 처리 시간은 각 GPU를 담당한 rank에서 측정한 경과 시간으로 연결하므로 노드 간 시계 offset을 비교하지 않는다.
+
+- `queue_wait_ms`: 실제 큐 진입부터 dequeue까지.
+- `model_ms`: `decode_batch` 전체 경과 시간. GPU 연산·H2D/D2H·CPU argmax·텐서 준비를 포함한다.
+- `cuda_span_ms`: 기본 CUDA stream에서 배치 앞뒤 이벤트 사이의 경과 시간. 복사와 CPU 커널 발행 사이의 유휴 구간을 포함하며 순수 커널 실행 시간의 합이 아니다.
+- `dispatch_transfer_submit_ms`: dequeue부터 결과 제출까지의 경과 시간에서 `model_ms`를 뺀 잔여 시간. MPI 입력·출력 전송, 배정·제출 등의 비용을 포함한다.
+- `release_lag_ms`: 예정 도착부터 실제 큐 진입까지의 지연.
+
+각 요청의 E2E는 `release_lag + queue_wait + model + dispatch_transfer_submit`으로 검산한다. 같은 배치의 모든 요청은 배치 처리 시간 전체를 겪으므로 `model_ms`를 배치 크기로 나누지 않는다. 요청 ID 누락·중복, GPU별 배치 번호·크기, 채점 가중 E2E와의 일치도 검사한다.
+
+원자료는 `tests/request_latency_results/requests.csv`(요청별), `batches.csv`(배치별), `summary.csv`(시드별), `by_batch_size.csv`(배치 크기별)다. 시드별 원본 로그·GPU 타이머 파일은 `obj/request-latency/`에 보관한다.
+
+실측은 요청 5120개·배치 206개다. 모든 값은 ms이며 아래 평균·p95는 요청 기준으로 계산했다. 같은 배치의 각 요청에 해당 배치 처리 시간을 연결했다.
+
+| 구간 | 평균 | p95 |
+|---|---:|---:|
+| 큐 대기 | 568.463 | 1082.518 |
+| 모델 배치 처리 | 583.801 | 606.374 |
+| CUDA 이벤트 구간 | 583.770 | 606.358 |
+| 배정·전송·제출 잔여 | 14.321 | 37.672 |
+| 큐 진입 지연 | 0.064 | 0.097 |
+| 요청 E2E | 1166.649 | 1670.325 |
+
+CUDA 이벤트 구간은 모델 배치 처리 안에 포함되므로 두 값을 더하지 않는다. 모델 처리와 CUDA 이벤트 구간의 평균 차이는 약 0.031ms였지만, 이벤트 구간 자체가 CPU 발행 사이의 틈을 포함하므로 이를 GPU 순수 커널 실행 합으로 해석하지 않는다.
+
+| Seed | 평균 큐 대기 | 큐 대기 p95 | 평균 모델 처리 | 평균 잔여 시간 | 가중 E2E |
+|---:|---:|---:|---:|---:|---:|
+| 42 | 641.354 | 1217.890 | 580.472 | 16.483 | 1244.091 |
+| 43 | 499.166 | 955.315 | 587.408 | 18.476 | 1102.817 |
+| 44 | 533.838 | 1059.888 | 586.545 | 11.785 | 1135.313 |
+| 45 | 663.428 | 1224.768 | 577.757 | 13.142 | 1259.673 |
+| 46 | 504.531 | 1078.862 | 586.823 | 11.718 | 1120.749 |
+
+관측된 배치 32는 151회, 모델 처리 평균 590.771ms였다. 배치 1은 GPU별 첫 배치를 포함한 40회, 평균 332.137ms였다. 입력 길이와 prefix cache 상태도 다른 관측 집계이므로 배치 크기만 바꾼 대조 실험은 아니다. 32를 초과하는 배치의 처리 시간은 이번 실행에서 측정하지 않았다. 다섯 시드 모두 정답 불일치 0/1024였고 요청별 시간 분해와 로그의 채점 가중 E2E 일치 검사를 통과했다. Slurm 작업 하나에서 순차 실행했고 시간 옵션은 지정하지 않았다.
+
+동적 배치 구상에서 `Q`를 가져오기 직전 큐 길이, `q`를 16 또는 32의 정렬 단위, `r`을 나눌 비율로 정의하면 실제 가져가는 수는 `min(Q, max(32, q*floor(Q/(r*q))))`다. 예를 들어 `Q=535,r=2,q=32`이면 256개가 된다. 큐 대기가 모델 처리만큼 크므로 대기 감소를 목표로 시험할 근거는 있으나, 이번 32 상한의 자료만으로 32 초과 배치의 지연이나 최적 비율을 결정할 수 없다. 이번 작업에서는 배치 정책을 변경하지 않았다.
+
+요청별 원자료는 [requests.csv](tests/request_latency_results/requests.csv), GPU 배치별 원자료는 [batches.csv](tests/request_latency_results/batches.csv), 배치 크기별 집계는 [by_batch_size.csv](tests/request_latency_results/by_batch_size.csv)에 있다.
+
 ## 과제 제약
 
 - x86 intrinsics, Pthread, OpenMP, MPI, CUDA 사용 가능. cuBLAS·cuDNN 등 외부 연산 라이브러리는 사용 불가.
