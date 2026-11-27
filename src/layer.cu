@@ -757,13 +757,26 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
         {
             const int r0 = min(lane, nk - 1), r1 = min(lane + 32, nk - 1);
             float a0 = 0.f, a1 = 0.f, b0 = 0.f, b1 = 0.f;
+            if (nk > 32) {
 #pragma unroll 8
-            for (int d = 0; d < HDIM; d += 2) {
-                const float qa = qs[w][d], qb = qs[w][d + 1];
-                a0 += qa * Ks[r0][d];
-                a1 += qb * Ks[r0][d + 1];
-                b0 += qa * Ks[r1][d];
-                b1 += qb * Ks[r1][d + 1];
+                for (int d = 0; d < HDIM; d += 2) {
+                    const float qa = qs[w][d], qb = qs[w][d + 1];
+                    a0 += qa * Ks[r0][d];
+                    a1 += qb * Ks[r0][d + 1];
+                    b0 += qa * Ks[r1][d];
+                    b1 += qb * Ks[r1][d + 1];
+                }
+            } else {  // at most 32 keys: one key per lane
+                float a2 = 0.f, a3 = 0.f;
+#pragma unroll 8
+                for (int d = 0; d < HDIM; d += 4) {
+                    a0 += qs[w][d] * Ks[r0][d];
+                    a1 += qs[w][d + 1] * Ks[r0][d + 1];
+                    a2 += qs[w][d + 2] * Ks[r0][d + 2];
+                    a3 += qs[w][d + 3] * Ks[r0][d + 3];
+                }
+                a0 += a2;
+                a1 += a3;
             }
             if (lane < nk) sc0 = (a0 + a1) / scale;
             if (lane + 32 < nk) sc1 = (b0 + b1) / scale;
