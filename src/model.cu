@@ -1,97 +1,477 @@
 #include "model.h"
+
 #include "config.h"
 #include "online_env.h"
+
+#include <cuda_runtime.h>
 #include <mpi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <numeric>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
-PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file)
-    : loader_(model_file),
-      embeddings_(loader_.load("model.embed_tokens.weight")),
-      final_norm_weight_(loader_.load("model.norm.weight")),
-      final_norm_bias_(loader_.load("model.norm.bias")),
-      lm_head_(loader_, "lm_head.weight", "lm_head.bias") {
-    layers_.reserve(mc26::NUM_LAYERS);
-    for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader_, i);
+#define CKE(x)                                                                       \
+    do {                                                                             \
+        cudaError_t err_ = (x);                                                      \
+        if (err_ != cudaSuccess)                                                     \
+            throw std::runtime_error(std::string(#x) + ": " + cudaGetErrorString(err_)); \
+    } while (0)
+
+namespace engine {
+
+constexpr int STEPS = static_cast<int>(mc26::MAX_DECODE_TOKENS);
+constexpr std::size_t ROW = gpu::VOCAB;
+constexpr std::size_t OUT_FLOATS = STEPS * ROW;
+constexpr int HDR_INTS = 16;
+constexpr std::size_t SLOT_FLOATS = OUT_FLOATS + HDR_INTS;
+constexpr std::size_t SLOT_BYTES = SLOT_FLOATS * sizeof(float);
+
+enum Tag { TAG_REQ = 11, TAG_CLOSE = 12, TAG_RESULT = 13, TAG_DONE = 14 };
+
+static int env_int(const char* name, int def) {
+    const char* v = std::getenv(name);
+    return (v && *v) ? std::atoi(v) : def;
 }
 
-void PhiTinyMoEModel::forward(const std::vector<int>& input_ids, Tensor& logits) const {
-    if (input_ids.empty()) throw std::invalid_argument("empty input");
-    const std::size_t s = input_ids.size();
-    if (s > mc26::MAX_POSITION_EMBEDDINGS) throw std::invalid_argument("sequence is too long");
-    Tensor hidden({s, mc26::HIDDEN_SIZE});
-    for (std::size_t si = 0; si < s; ++si) {
-        const int token = input_ids[si];
-        if (token < 0 || static_cast<std::size_t>(token) >= mc26::VOCAB_SIZE) throw std::invalid_argument("token out of vocabulary");
-        for (std::size_t h = 0; h < mc26::HIDDEN_SIZE; ++h) hidden.at(si, h) = embeddings_.at(static_cast<std::size_t>(token), h);
-    }
-    for (const auto& layer : layers_) { Tensor next; layer.forward(hidden, next); hidden = std::move(next); }
-    Tensor normed(hidden.shape());
-    tensor_ops::layer_norm(hidden, final_norm_weight_, final_norm_bias_, mc26::NORM_EPS, normed);
-    Tensor last({1, mc26::HIDDEN_SIZE});
-    for (std::size_t h = 0; h < mc26::HIDDEN_SIZE; ++h) last.at(0, h) = normed.at(s - 1, h);
-    lm_head_.forward(last, logits);
-    logits.reshape({1, mc26::VOCAB_SIZE});
+static double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
-    int mpi_rank = 0;
-    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
-    // Only rank 0 owns the online queue. Add MPI worker/distribution code here.
-    if (mpi_rank != 0) return;
-
-    if (max_new_tokens == 0) {
-        throw std::invalid_argument("max_new_tokens must be positive");
+// Pinned, device-mapped buffers holding one request's 8 x VOCAB logits (plus a
+// small header used for MPI transfers).
+class OutputPool {
+public:
+    explicit OutputPool(std::size_t n) {
+        CKE(cudaHostAlloc(reinterpret_cast<void**>(&base_), n * SLOT_BYTES,
+                          cudaHostAllocMapped | cudaHostAllocPortable));
+        free_.reserve(n);
+        for (std::size_t i = n; i-- > 0;) free_.push_back(base_ + i * SLOT_FLOATS);
     }
-
-    std::vector<std::vector<int>> input_ids;
-    std::vector<std::size_t> request_ids;
-    std::vector<int> priorities;
-
-    while (online_dequeue_requests(input_ids, request_ids, priorities, 1)) {
-
-        Tensor logits;
-        std::vector<std::vector<int>> generated_ids;
-        decode_batch(input_ids, max_new_tokens, logits, generated_ids);
-
-        online_submit_output(request_ids, std::move(logits), std::move(generated_ids));
+    ~OutputPool() { cudaFreeHost(base_); }
+    float* acquire() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return !free_.empty(); });
+        float* p = free_.back();
+        free_.pop_back();
+        return p;
     }
-}
+    void release(float* p) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            free_.push_back(p);
+        }
+        cv_.notify_one();
+    }
+    static void release_cb(float* p, void* ctx) noexcept { static_cast<OutputPool*>(ctx)->release(p); }
 
-void PhiTinyMoEModel::decode_batch(
-    const std::vector<std::vector<int>>& input_ids,
-    std::size_t max_new_tokens,
-    Tensor& logits,
-    std::vector<std::vector<int>>& generated_ids) const {
-    const std::size_t batch = input_ids.size();
-    logits = Tensor({batch, max_new_tokens, mc26::VOCAB_SIZE});
-    generated_ids.assign(batch, {});
+private:
+    float* base_ = nullptr;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<float*> free_;
+};
 
-    for (std::size_t b = 0; b < batch; ++b) {
-        std::vector<int> prefix = input_ids[b];
-        generated_ids[b].reserve(max_new_tokens);
+struct Request {
+    std::size_t id = 0;
+    int prio = 1;
+    std::vector<int> tokens;
+};
 
-        for (std::size_t step = 0; step < max_new_tokens; ++step) {
-            Tensor one_logits;
-            forward(prefix, one_logits);
+class Sink {
+public:
+    virtual ~Sink() = default;
+    virtual void complete(std::size_t id, int prio, std::vector<int>&& gen, float* out, int gpu) = 0;
+};
 
-            int next_token = 0;
-            float best_logit = one_logits.at(0, 0);
-            for (std::size_t v = 1; v < mc26::VOCAB_SIZE; ++v) {
-                const float value = one_logits.at(0, v);
-                if (value > best_logit) {
-                    best_logit = value;
-                    next_token = static_cast<int>(v);
+struct WorkerStats {
+    long iters = 0;
+    long tokens = 0;
+    long seqs = 0;
+    double busy = 0;
+    int max_T = 0;
+};
+
+class Worker {
+public:
+    Worker(gpu::GpuModel* m, int global_index) : m_(m), global_(global_index) {}
+
+    void start(Sink* sink, OutputPool* pool) {
+        closed_ = false;
+        stats_ = WorkerStats{};
+        th_ = std::thread([this, sink, pool] { loop(sink, pool); });
+    }
+    void push(Request&& r) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            inbox_.push_back(std::move(r));
+        }
+        cv_.notify_one();
+    }
+    void close() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            closed_ = true;
+        }
+        cv_.notify_one();
+    }
+    void join() {
+        if (th_.joinable()) th_.join();
+        if (!error_.empty()) throw std::runtime_error(error_);
+    }
+    const WorkerStats& stats() const { return stats_; }
+
+    std::atomic<int> load{0};
+
+private:
+    struct Act {
+        Request req;
+        int slot = -1;
+        int ctx = 0;
+        std::vector<int> gen;
+        float* out = nullptr;
+    };
+
+    void loop(Sink* sink, OutputPool* pool) {
+        try {
+            CKE(cudaSetDevice(m_->device()));
+            std::vector<int> free_slots(m_->kv_slots());
+            std::iota(free_slots.rbegin(), free_slots.rend(), 0);
+            std::vector<Act> act, fresh;
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    if (act.empty()) cv_.wait(lk, [&] { return closed_ || !inbox_.empty(); });
+                    if (act.empty() && inbox_.empty() && closed_) break;
+                    int T = static_cast<int>(act.size());
+                    while (!inbox_.empty() && !free_slots.empty() &&
+                           static_cast<int>(act.size() + fresh.size()) < gpu::R_MAX) {
+                        const int L = static_cast<int>(inbox_.front().tokens.size());
+                        if (T + L > gpu::T_MAX) break;
+                        Act a;
+                        a.req = std::move(inbox_.front());
+                        inbox_.pop_front();
+                        a.slot = free_slots.back();
+                        free_slots.pop_back();
+                        fresh.push_back(std::move(a));
+                        T += L;
+                    }
+                }
+                if (act.empty() && fresh.empty()) continue;
+                for (auto& a : fresh) a.out = pool->acquire();
+
+                gpu::Plan* p = m_->plan();
+                int t = 0, r = 0;
+                for (auto& a : act) {
+                    p->seq[r] = gpu::SeqDesc{a.slot, t, 1, a.ctx};
+                    p->tok_id[t] = a.gen.back();
+                    p->tok_pos[t] = a.ctx;
+                    p->tok_slot[t] = a.slot;
+                    p->last_tok[r] = t;
+                    p->out_ptr[r] = a.out + a.gen.size() * ROW;
+                    ++t;
+                    ++r;
+                }
+                for (auto& a : fresh) {
+                    const int L = static_cast<int>(a.req.tokens.size());
+                    p->seq[r] = gpu::SeqDesc{a.slot, t, L, 0};
+                    for (int i = 0; i < L; ++i) {
+                        p->tok_id[t + i] = a.req.tokens[i];
+                        p->tok_pos[t + i] = i;
+                        p->tok_slot[t + i] = a.slot;
+                    }
+                    p->last_tok[r] = t + L - 1;
+                    p->out_ptr[r] = a.out;
+                    t += L;
+                    ++r;
+                }
+                p->T = t;
+                p->R = r;
+                const double t0 = now_s();
+                m_->launch();
+                const int* next = m_->wait();
+                stats_.busy += now_s() - t0;
+                stats_.iters++;
+                stats_.tokens += t;
+                stats_.max_T = std::max(stats_.max_T, t);
+                r = 0;
+                for (auto& a : act) {
+                    a.gen.push_back(next[r++]);
+                    a.ctx += 1;
+                }
+                for (auto& a : fresh) {
+                    a.gen.push_back(next[r++]);
+                    a.ctx = static_cast<int>(a.req.tokens.size());
+                    act.push_back(std::move(a));
+                }
+                fresh.clear();
+                for (std::size_t i = 0; i < act.size();) {
+                    Act& a = act[i];
+                    const int n = static_cast<int>(a.gen.size());
+                    if (n >= STEPS || a.gen.back() == mc26::EOS_TOKEN_ID) {
+                        if (n < STEPS) std::memset(a.out + n * ROW, 0, (STEPS - n) * ROW * sizeof(float));
+                        free_slots.push_back(a.slot);
+                        stats_.seqs++;
+                        sink->complete(a.req.id, a.req.prio, std::move(a.gen), a.out, global_);
+                        load.fetch_sub(1);
+                        if (i + 1 != act.size()) act[i] = std::move(act.back());
+                        act.pop_back();
+                    } else {
+                        ++i;
+                    }
                 }
             }
-
-            for (std::size_t v = 0; v < mc26::VOCAB_SIZE; ++v) {
-                logits.at(b, step, v) = one_logits.at(0, v);
-            }
-            generated_ids[b].push_back(next_token);
-
-            if (next_token == mc26::EOS_TOKEN_ID) break;
-            prefix.push_back(next_token);
+        } catch (const std::exception& e) {
+            error_ = e.what();
+            std::fprintf(stderr, "worker %d error: %s\n", global_, e.what());
+            std::fflush(stderr);
+            MPI_Abort(MPI_COMM_WORLD, 1);
         }
     }
+
+    gpu::GpuModel* m_;
+    int global_;
+    std::thread th_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Request> inbox_;
+    bool closed_ = false;
+    std::string error_;
+    WorkerStats stats_;
+};
+
+class LocalSink : public Sink {
+public:
+    explicit LocalSink(OutputPool* pool) : pool_(pool) {}
+    void complete(std::size_t id, int, std::vector<int>&& gen, float* out, int) override {
+        Tensor logits = Tensor::adopt({1, static_cast<std::size_t>(STEPS), ROW}, out,
+                                      TensorRelease{&OutputPool::release_cb, pool_});
+        std::vector<std::vector<int>> g(1);
+        g[0] = std::move(gen);
+        online_submit_output({id}, std::move(logits), std::move(g));
+    }
+
+private:
+    OutputPool* pool_;
+};
+
+class RemoteSink : public Sink {
+public:
+    explicit RemoteSink(OutputPool* pool) : pool_(pool) {}
+    void complete(std::size_t id, int prio, std::vector<int>&& gen, float* out, int gpu) override {
+        int* h = reinterpret_cast<int*>(out + OUT_FLOATS);
+        h[0] = gpu;
+        h[1] = static_cast<int>(id & 0x7fffffff);
+        h[2] = static_cast<int>(id >> 31);
+        h[3] = prio;
+        h[4] = static_cast<int>(gen.size());
+        for (int i = 0; i < STEPS; ++i) h[5 + i] = i < static_cast<int>(gen.size()) ? gen[i] : -1;
+        MPI_Send(out, static_cast<int>(SLOT_BYTES), MPI_BYTE, 0, TAG_RESULT, MPI_COMM_WORLD);
+        pool_->release(out);
+    }
+
+private:
+    OutputPool* pool_;
+};
+
+class Engine {
+public:
+    explicit Engine(const std::string& path) {
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank_);
+        MPI_Comm_size(MPI_COMM_WORLD, &size_);
+        int ndev = 0;
+        CKE(cudaGetDeviceCount(&ndev));
+        ndev = std::min(ndev, env_int("MC_NGPU", ndev));
+        if (ndev <= 0) throw std::runtime_error("no CUDA devices");
+        // MC_WFMT: 0 = fp32, 1 = fp16, 2 = bf16 (default; lossless for this checkpoint)
+        const gpu::WFmt fmt = static_cast<gpu::WFmt>(env_int("MC_WFMT", 2));
+        const int slots = env_int("MC_SLOTS", 96);
+        stats_ = env_int("MC_STATS", 0) != 0;
+
+        std::vector<int> counts(size_);
+        MPI_Allgather(&ndev, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        for (int r = 0; r < size_; ++r)
+            for (int i = 0; i < counts[r]; ++i) gpus_.push_back({r, i});
+
+        std::vector<gpu::GpuModel*> raw;
+        for (int d = 0; d < ndev; ++d) {
+            models_.emplace_back(new gpu::GpuModel(d, fmt, slots));
+            raw.push_back(models_.back().get());
+        }
+        {
+            ModelLoader loader(path);
+            gpu::GpuModel::load_all(loader, raw);
+        }
+        pool_.reset(new OutputPool(rank_ == 0 ? 1280 : 512));
+        int base = 0;
+        for (int r = 0; r < rank_; ++r) base += counts[r];
+        for (int d = 0; d < ndev; ++d) workers_.emplace_back(new Worker(models_[d].get(), base + d));
+        remote_load_.reset(new std::atomic<int>[gpus_.size()]);
+        for (std::size_t i = 0; i < gpus_.size(); ++i) remote_load_[i] = 0;
+    }
+
+    void run() {
+        if (rank_ == 0) run_root();
+        else run_remote();
+    }
+
+private:
+    struct GpuRef { int rank, local; };
+
+    int load_of(int g) const {
+        if (gpus_[g].rank == 0) return workers_[gpus_[g].local]->load.load();
+        return remote_load_[g].load();
+    }
+
+    void run_root() {
+        LocalSink sink(pool_.get());
+        for (auto& w : workers_) w->start(&sink, pool_.get());
+        std::thread receiver;
+        std::string recv_error;
+        if (size_ > 1) {
+            receiver = std::thread([&] {
+                try { receive_loop(); } catch (const std::exception& e) { recv_error = e.what(); }
+            });
+        }
+        std::vector<std::vector<int>> inputs;
+        std::vector<std::size_t> ids;
+        std::vector<int> prios;
+        std::vector<int> order;
+        std::vector<int> msg;
+        const int G = static_cast<int>(gpus_.size());
+        int rr = 0;
+        while (online_dequeue_requests(inputs, ids, prios, 1u << 20) > 0) {
+            order.resize(ids.size());
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prios[a] > prios[b]; });
+            for (int k : order) {
+                int best = -1, best_load = 1 << 30;
+                for (int j = 0; j < G; ++j) {
+                    const int g = (rr + j) % G;
+                    const int l = load_of(g);
+                    if (l < best_load) { best_load = l; best = g; }
+                }
+                rr = (rr + 1) % G;
+                Request req;
+                req.id = ids[k];
+                req.prio = prios[k];
+                req.tokens = std::move(inputs[k]);
+                const GpuRef ref = gpus_[best];
+                if (ref.rank == 0) {
+                    workers_[ref.local]->load.fetch_add(1);
+                    workers_[ref.local]->push(std::move(req));
+                } else {
+                    remote_load_[best].fetch_add(1);
+                    msg.assign({ref.local, static_cast<int>(req.id & 0x7fffffff), static_cast<int>(req.id >> 31),
+                                req.prio, static_cast<int>(req.tokens.size())});
+                    msg.insert(msg.end(), req.tokens.begin(), req.tokens.end());
+                    MPI_Send(msg.data(), static_cast<int>(msg.size()), MPI_INT, ref.rank, TAG_REQ, MPI_COMM_WORLD);
+                }
+            }
+        }
+        for (auto& w : workers_) w->close();
+        for (int r = 1; r < size_; ++r) MPI_Send(nullptr, 0, MPI_INT, r, TAG_CLOSE, MPI_COMM_WORLD);
+        for (auto& w : workers_) w->join();
+        if (receiver.joinable()) receiver.join();
+        if (!recv_error.empty()) throw std::runtime_error(recv_error);
+        print_stats();
+    }
+
+    void receive_loop() {
+        int pending_done = size_ - 1;
+        std::vector<int> dummy(1);
+        while (pending_done > 0) {
+            MPI_Status st;
+            MPI_Probe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &st);
+            if (st.MPI_TAG == TAG_DONE) {
+                MPI_Recv(dummy.data(), 1, MPI_INT, st.MPI_SOURCE, TAG_DONE, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                --pending_done;
+                continue;
+            }
+            if (st.MPI_TAG != TAG_RESULT) throw std::runtime_error("unexpected MPI tag on rank 0");
+            float* buf = pool_->acquire();
+            MPI_Recv(buf, static_cast<int>(SLOT_BYTES), MPI_BYTE, st.MPI_SOURCE, TAG_RESULT, MPI_COMM_WORLD,
+                     MPI_STATUS_IGNORE);
+            const int* h = reinterpret_cast<const int*>(buf + OUT_FLOATS);
+            const int g = h[0];
+            const std::size_t id = static_cast<std::size_t>(h[1]) | (static_cast<std::size_t>(h[2]) << 31);
+            const int n = h[4];
+            std::vector<std::vector<int>> gen(1);
+            gen[0].assign(h + 5, h + 5 + n);
+            remote_load_[g].fetch_sub(1);
+            Tensor logits = Tensor::adopt({1, static_cast<std::size_t>(STEPS), ROW}, buf,
+                                          TensorRelease{&OutputPool::release_cb, pool_.get()});
+            online_submit_output({id}, std::move(logits), std::move(gen));
+        }
+    }
+
+    void run_remote() {
+        RemoteSink sink(pool_.get());
+        for (auto& w : workers_) w->start(&sink, pool_.get());
+        std::vector<int> buf(64);
+        for (;;) {
+            MPI_Status st;
+            MPI_Probe(0, MPI_ANY_TAG, MPI_COMM_WORLD, &st);
+            int n = 0;
+            MPI_Get_count(&st, MPI_INT, &n);
+            if (static_cast<int>(buf.size()) < std::max(n, 1)) buf.resize(std::max(n, 1));
+            MPI_Recv(buf.data(), n, MPI_INT, 0, st.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            if (st.MPI_TAG == TAG_CLOSE) break;
+            Request req;
+            const int local = buf[0];
+            req.id = static_cast<std::size_t>(buf[1]) | (static_cast<std::size_t>(buf[2]) << 31);
+            req.prio = buf[3];
+            req.tokens.assign(buf.begin() + 5, buf.begin() + 5 + buf[4]);
+            workers_[local]->load.fetch_add(1);
+            workers_[local]->push(std::move(req));
+        }
+        for (auto& w : workers_) w->close();
+        for (auto& w : workers_) w->join();
+        int z = 0;
+        MPI_Send(&z, 1, MPI_INT, 0, TAG_DONE, MPI_COMM_WORLD);
+        print_stats();
+    }
+
+    void print_stats() {
+        if (!stats_) return;
+        for (std::size_t i = 0; i < workers_.size(); ++i) {
+            const WorkerStats& s = workers_[i]->stats();
+            std::fprintf(stderr, "[rank %d gpu %zu] iters=%ld seqs=%ld tokens=%ld maxT=%d busy=%.1fms avg_iter=%.2fms\n",
+                         rank_, i, s.iters, s.seqs, s.tokens, s.max_T, s.busy * 1e3,
+                         s.iters ? s.busy * 1e3 / s.iters : 0.0);
+        }
+        std::fflush(stderr);
+    }
+
+    int rank_ = 0, size_ = 1;
+    bool stats_ = false;
+    std::vector<GpuRef> gpus_;
+    std::vector<std::unique_ptr<gpu::GpuModel>> models_;
+    std::vector<std::unique_ptr<Worker>> workers_;
+    std::unique_ptr<OutputPool> pool_;
+    std::unique_ptr<std::atomic<int>[]> remote_load_;
+};
+
+}  // namespace engine
+
+PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file)
+    : engine_(new engine::Engine(model_file)) {}
+
+PhiTinyMoEModel::~PhiTinyMoEModel() = default;
+
+void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
+    if (max_new_tokens != mc26::MAX_DECODE_TOKENS)
+        throw std::invalid_argument("max_new_tokens must equal MAX_DECODE_TOKENS");
+    engine_->run();
 }

@@ -1,23 +1,46 @@
 #pragma once
 
 #include <cstddef>
+#include <initializer_list>
+#include <memory>
 #include <string>
 #include <vector>
+
+// Host tensor. Storage is a raw float buffer so that the inference engine can
+// hand pinned (page-locked) result buffers to the online environment without
+// an extra copy. A custom release callback returns such buffers to their pool.
+struct TensorRelease {
+    void (*fn)(float*, void*) = nullptr;
+    void* ctx = nullptr;
+    void operator()(float* p) const noexcept {
+        if (fn) fn(p, ctx);
+        else delete[] p;
+    }
+};
 
 class Tensor {
 public:
     Tensor() = default;
     explicit Tensor(std::vector<std::size_t> shape);
+    Tensor(const Tensor& other);
+    Tensor& operator=(const Tensor& other);
+    Tensor(Tensor&&) noexcept = default;
+    Tensor& operator=(Tensor&&) noexcept = default;
+
+    // Wraps an externally owned buffer; release(data) is invoked on destruction.
+    static Tensor adopt(std::vector<std::size_t> shape, float* data, TensorRelease release);
+    // Allocates without zero-filling.
+    static Tensor uninitialized(std::vector<std::size_t> shape);
 
     std::size_t ndim() const { return shape_.size(); }
-    std::size_t size() const { return data_.size(); }
+    std::size_t size() const { return size_; }
     std::size_t size(std::size_t dim) const;
     const std::vector<std::size_t>& shape() const { return shape_; }
 
-    float* data() { return data_.data(); }
-    const float* data() const { return data_.data(); }
-    float& operator[](std::size_t i) { return data_[i]; }
-    const float& operator[](std::size_t i) const { return data_[i]; }
+    float* data() { return buf_.get(); }
+    const float* data() const { return buf_.get(); }
+    float& operator[](std::size_t i) { return buf_[i]; }
+    const float& operator[](std::size_t i) const { return buf_[i]; }
 
     float& at(std::size_t i);
     float& at(std::size_t i, std::size_t j);
@@ -34,19 +57,7 @@ public:
 
 private:
     std::vector<std::size_t> shape_;
-    std::vector<float> data_;
+    std::size_t size_ = 0;
+    std::unique_ptr<float[], TensorRelease> buf_;
     std::size_t offset(std::initializer_list<std::size_t> indices) const;
 };
-
-namespace tensor_ops {
-void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c);
-void add_inplace(Tensor& a, const Tensor& b);
-void add_bias_inplace(Tensor& a, const Tensor& bias);
-void mul(const Tensor& a, const Tensor& b, Tensor& c);
-void silu(const Tensor& x, Tensor& y);
-void layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias,
-                float eps, Tensor& y);
-void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
-                std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
-                float theta);
-}
