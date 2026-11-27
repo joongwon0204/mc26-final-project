@@ -3,6 +3,7 @@
 #include "config.h"
 #include "model_loader.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -12,7 +13,16 @@
 // Device-side Phi-tiny-MoE implementation. One GpuModel owns a full copy of the
 // weights on one GPU, a KV cache with a fixed number of request slots and the
 // workspaces needed to run one mixed prefill/decode iteration.
+//
+// Weights are kept in BF16. Every float32 weight of this checkpoint is exactly
+// representable in BF16 (the low 16 bits are zero), so this is lossless.
+// GEMMs run on tensor cores with FP32 accumulation; activations are split into
+// three BF16 terms (x = hi + mid + lo, relative error <= 2^-26) so every product
+// keeps FP32-level accuracy. Large weights are stored in 64x64 tiles so that a
+// GEMM pipeline stage streams one contiguous 8 KB block.
 namespace gpu {
+
+using bf16 = __nv_bfloat16;
 
 constexpr int HID = 4096;
 constexpr int QDIM = 2048;
@@ -29,8 +39,6 @@ constexpr int MAX_POS = 40;   // prompt (<= 32) + 7 fed-back decode tokens
 
 constexpr int T_MAX = 1024;   // tokens per iteration
 constexpr int R_MAX = 128;    // sequences per iteration
-
-enum class WFmt : int { F32 = 0, F16 = 1, BF16 = 2 };
 
 struct SeqDesc {
     int slot;       // KV cache slot
@@ -53,16 +61,16 @@ struct Plan {
 
 struct LayerPtrs {
     float* ln1_w; float* ln1_b; float* ln2_w; float* ln2_b;
-    void* wqkv; float* bqkv;   // [HID][QKVDIM]
-    void* wo; float* bo;       // [QDIM][HID]
-    float* gate;               // [NEXP][HID]
-    void* w13;                 // [NEXP][HID][2*INTER] (gate/up interleaved)
-    void* w2;                  // [NEXP][INTER][HID]
+    bf16* wqkv; float* bqkv;   // [QKVDIM][HID] (tiled)
+    bf16* wo; float* bo;       // [HID][QDIM] (tiled)
+    float* gate;               // [NEXP][HID] (fp32, routing is precision sensitive)
+    bf16* w13;                 // [NEXP][2*INTER][HID] (tiled), gate/up rows interleaved in groups of 8
+    bf16* w2;                  // [NEXP][HID][INTER] (tiled)
 };
 
 class GpuModel {
 public:
-    GpuModel(int device, WFmt fmt, int kv_slots);
+    GpuModel(int device, int kv_slots);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -80,13 +88,12 @@ public:
 
 private:
     void allocate();
-    void gemm(const float* A, int lda, const int* a_rows, int M,
-              const void* W, long long w_stride_e, int N, int K,
-              const int4* tiles, const int* num_tiles, int max_tiles, int bm,
-              int rows_total, int& splits);
+    // mode 0: write split-K partials to part_; mode 1: W13 -> silu(gate)*up into act planes
+    void gemm(int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W, long long w_stride_e,
+              int N, int K, const int4* tiles, const int* num_tiles, int rows_per_group, int rows_total,
+              int& splits);
 
     int device_;
-    WFmt fmt_;
     int kv_slots_;
     int num_sms_ = 82;
     cudaStream_t stream_ = nullptr;
@@ -98,7 +105,7 @@ private:
     float* embed_ = nullptr;
     float* norm_w_ = nullptr;
     float* norm_b_ = nullptr;
-    void* lm_w_ = nullptr;   // [HID][VOCAB]
+    bf16* lm_w_ = nullptr;   // [VOCAB][HID] (tiled)
     float* lm_b_ = nullptr;
     LayerPtrs layers_[NLAYER];
     float2* rope_ = nullptr; // [MAX_POS][HDIM/2] (cos, sin)
@@ -111,8 +118,15 @@ private:
     Plan* h_plan_ = nullptr;
     Plan* d_plan_ = nullptr;
     int* h_next_ = nullptr;   // mapped
-    float* x_ = nullptr; float* xn_ = nullptr; float* h_ = nullptr; float* hn_ = nullptr;
-    float* q_ = nullptr; float* ao_ = nullptr; float* act_ = nullptr;
+    float* x_ = nullptr;      // residual stream entering a layer
+    float* h_ = nullptr;      // residual stream after attention
+    // GEMM inputs as three BF16 planes (plane stride = rows * width)
+    bf16* xn_ = nullptr;      // input layer norm output       [3][T_MAX][HID]
+    bf16* hn_ = nullptr;      // post-attention norm output    [3][T_MAX][HID]
+    bf16* ao_ = nullptr;      // attention output              [3][T_MAX][QDIM]
+    bf16* act_ = nullptr;     // expert activations            [3][2*T_MAX][INTER]
+    int* tickets_ = nullptr;  // split-K fixup counters
+    int* group_ctr_ = nullptr;
     float* part_ = nullptr; std::size_t part_cap_ = 0;
     float* logits_ = nullptr;
     int2* exp_ids_ = nullptr;
@@ -120,7 +134,6 @@ private:
     int* assign_tok_ = nullptr;
     int4* tiles_ = nullptr;
     int* num_tiles_ = nullptr;
-    int last_T_ = 0, last_R_ = 0;
 };
 
 }  // namespace gpu

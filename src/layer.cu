@@ -1,13 +1,10 @@
 #include "layer.h"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -25,8 +22,14 @@
 namespace gpu {
 namespace {
 
+constexpr int TERMS = 2;                                       // bf16 terms per activation
+constexpr std::size_t XN_PLANE = static_cast<std::size_t>(T_MAX) * HID;
+constexpr std::size_t AO_PLANE = static_cast<std::size_t>(T_MAX) * QDIM;
+constexpr std::size_t ACT_PLANE = static_cast<std::size_t>(2 * T_MAX) * INTER;
+constexpr int TICKETS = 16384;
+
 // ---------------------------------------------------------------------------
-// Small device helpers
+// Device helpers
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
     const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
@@ -35,6 +38,24 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(s));
+}
+__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(s));
+}
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -47,7 +68,6 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-// Sum across a block of NT threads (NT multiple of 32). Result broadcast to all.
 template <int NT>
 __device__ __forceinline__ float block_sum(float v, float* red) {
     v = warp_sum(v);
@@ -61,63 +81,71 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
     return r;
 }
 
-template <typename T> struct WLoad;
-template <> struct WLoad<float> {
-    static __device__ __forceinline__ void load4(const float* p, float* o) {
-        const float4 v = *reinterpret_cast<const float4*>(p);
-        o[0] = v.x; o[1] = v.y; o[2] = v.z; o[3] = v.w;
-    }
-};
-template <> struct WLoad<__nv_bfloat16> {
-    static __device__ __forceinline__ void load4(const __nv_bfloat16* p, float* o) {
-        // bf16 -> fp32 is exact: place the 16 stored bits in the high half.
-        const uint2 v = *reinterpret_cast<const uint2*>(p);
-        o[0] = __uint_as_float(v.x << 16); o[1] = __uint_as_float(v.x & 0xffff0000u);
-        o[2] = __uint_as_float(v.y << 16); o[3] = __uint_as_float(v.y & 0xffff0000u);
-    }
-};
-template <> struct WLoad<__half> {
-    static __device__ __forceinline__ void load4(const __half* p, float* o) {
-        const uint2 v = *reinterpret_cast<const uint2*>(p);
-        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
-        const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
-        o[0] = a.x; o[1] = a.y; o[2] = b.x; o[3] = b.y;
-    }
-};
+// x = hi + mid + lo, each a BF16 value; all subtractions are exact in FP32.
+__device__ __forceinline__ void split3(float x, bf16& h, bf16& m, bf16& l) {
+    h = __float2bfloat16_rn(x);
+    const float r1 = x - __bfloat162float(h);
+    m = __float2bfloat16_rn(r1);
+    const float r2 = r1 - __bfloat162float(m);
+    l = __float2bfloat16_rn(r2);
+}
+// Stores 4 consecutive values into the TERMS planes (plane stride ps elements).
+__device__ __forceinline__ void split_store4(const float4 v, bf16* __restrict__ dst, std::size_t ps) {
+    bf16 h[4], m[4], l[4];
+    split3(v.x, h[0], m[0], l[0]);
+    split3(v.y, h[1], m[1], l[1]);
+    split3(v.z, h[2], m[2], l[2]);
+    split3(v.w, h[3], m[3], l[3]);
+    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(h);
+    if (TERMS >= 2) *reinterpret_cast<uint2*>(dst + ps) = *reinterpret_cast<const uint2*>(m);
+    if (TERMS >= 3) *reinterpret_cast<uint2*>(dst + 2 * ps) = *reinterpret_cast<const uint2*>(l);
+}
+__device__ __forceinline__ void split_store1(const float v, bf16* __restrict__ dst, std::size_t ps) {
+    bf16 h, m, l;
+    split3(v, h, m, l);
+    dst[0] = h;
+    if (TERMS >= 2) dst[ps] = m;
+    if (TERMS >= 3) dst[2 * ps] = l;
+}
 
 // ---------------------------------------------------------------------------
-// Tiled SIMT GEMM: P[z][row][n] = sum_{k in chunk z} A[arow(row)][k] * W[e][k][n]
-// W is stored K-major ([K][N]) so that a tile row is contiguous in N.
+// Tensor-core GEMM (BF16 x BF16 -> FP32), "swapped" so that weight rows map to
+// the MMA M dimension and tokens to the N dimension (8 tokens per MMA):
+//   C[row][n] = sum_k X[arow(row)][k] * W[e][n][k],  X = sum of TERMS bf16 planes
+// W is stored in 64x64 tiles: element (n, k) of an [N][K] matrix lives at
+//   ((n/64) * (K/64) + k/64) * 4096 + (n%64) * 64 + k%64.
+// mode 0 writes split-K partials P[z][row][n]; mode 1 (W13) applies
+// silu(gate) * up and writes the activation planes (split-K partials are
+// reduced in a fixed order by the last CTA of each tile).
 // ---------------------------------------------------------------------------
-struct GemmArgs {
-    const float* A; int lda; const int* a_rows; int M;
-    const void* W; long long w_stride_e; int N; int K; int k_chunk;
+struct TcArgs {
+    const bf16* X; std::size_t x_plane; int lda; const int* a_rows; int M;
+    const bf16* W; long long w_stride_e; int N; int K; int k_chunk;
     float* P; long long p_stride;
     const int4* tiles; const int* num_tiles;
+    bf16* act; int* tickets;
 };
 
-template <typename WT, int BM, int BN, int BK, int TM, int TN, int STAGES>
-struct GemmCfg {
-    static constexpr int NT = (BM / TM) * (BN / TN);
-    static constexpr int AK = BK + 4;
-    static constexpr int WN = BN + 16 / (int)sizeof(WT);
-    static constexpr int A_STAGE = BM * AK;  // floats
-    static constexpr int W_STAGE = BK * WN;  // WT elements
-    static constexpr std::size_t SMEM = STAGES * (A_STAGE * sizeof(float) + W_STAGE * sizeof(WT));
+template <int WN_, int WT_, int MT_, int NT8_, int BK_, int ST_>
+struct Tc {
+    static constexpr int WN = WN_, WT = WT_, MT = MT_, NT8 = NT8_, BK = BK_, ST = ST_;
+    static constexpr int NTH = WN * WT * 32;
+    static constexpr int BN = WN * MT * 16;
+    static constexpr int BT = WT * NT8 * 8;
+    static constexpr int LDS = BK + 8;
+    static constexpr int W_STAGE = BN * LDS;
+    static constexpr int X_STAGE = BT * LDS;
+    static constexpr int PIPE_BYTES = ST * (W_STAGE + TERMS * X_STAGE) * 2;
+    static constexpr int EPI_LD = BN + 4;
+    static constexpr int EPI_BYTES = BT * EPI_LD * 4;
+    static constexpr int SMEM = PIPE_BYTES > EPI_BYTES ? PIPE_BYTES : EPI_BYTES;
 };
 
-template <typename WT, int BM, int BN, int BK, int TM, int TN, int STAGES>
-__global__ void __launch_bounds__((BM / TM) * (BN / TN))
-gemm_kernel(GemmArgs g) {
-    using C = GemmCfg<WT, BM, BN, BK, TM, TN, STAGES>;
-    constexpr int NT = C::NT;
-    constexpr int TXN = BN / TN;
-    constexpr int TYN = BM / TM;
-    constexpr int AK = C::AK;
-    constexpr int WN = C::WN;
+template <class C, int MODE>
+__global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    float* As = reinterpret_cast<float*>(smem_raw);
-    WT* Ws = reinterpret_cast<WT*>(smem_raw + STAGES * C::A_STAGE * sizeof(float));
+    bf16* Ws = reinterpret_cast<bf16*>(smem_raw);
+    bf16* Xs = Ws + C::ST * C::W_STAGE;  // [ST][TERMS][BT][LDS]
 
     int e = 0, row0, rows;
     if (g.tiles) {
@@ -125,127 +153,239 @@ gemm_kernel(GemmArgs g) {
         const int4 t = g.tiles[blockIdx.y];
         e = t.x; row0 = t.y; rows = t.z;
     } else {
-        row0 = blockIdx.y * BM;
-        rows = min(BM, g.M - row0);
+        row0 = blockIdx.y * C::BT;
+        rows = min(C::BT, g.M - row0);
         if (rows <= 0) return;
     }
-    const int n0 = blockIdx.x * BN;
+    const int n0 = blockIdx.x * C::BN;
     const int kbase = blockIdx.z * g.k_chunk;
-    const int ktiles = g.k_chunk / BK;
-    const WT* W = reinterpret_cast<const WT*>(g.W) + static_cast<std::size_t>(e) * g.w_stride_e + n0 +
-                  static_cast<std::size_t>(kbase) * g.N;
+    const int ktiles = g.k_chunk / C::BK;
+    const int KT = g.K >> 6;
+    const bf16* Wg = g.W + static_cast<std::size_t>(e) * g.w_stride_e;
     const int tid = threadIdx.x;
 
-    constexpr int A_CPR = BK / 4;
-    constexpr int A_CHUNKS = BM * A_CPR;
-    constexpr int A_ITERS = (A_CHUNKS + NT - 1) / NT;
-    constexpr int W_EPC = 16 / (int)sizeof(WT);
-    constexpr int W_CPR = BN / W_EPC;
-    constexpr int W_CHUNKS = BK * W_CPR;
-    constexpr int W_ITERS = (W_CHUNKS + NT - 1) / NT;
+    constexpr int CPR = C::BK / 8;
+    constexpr int W_CH = C::BN * CPR;
+    constexpr int W_IT = (W_CH + C::NTH - 1) / C::NTH;
+    constexpr int X_CH = C::BT * CPR;
+    constexpr int X_IT = (X_CH + C::NTH - 1) / C::NTH;
 
-    const float* a_src[A_ITERS];
-    int a_soff[A_ITERS];
-    bool a_ok[A_ITERS];
+    std::size_t w_src[W_IT];
+    int w_off[W_IT];
 #pragma unroll
-    for (int i = 0; i < A_ITERS; ++i) {
-        const int c = tid + i * NT;
-        a_ok[i] = false;
-        a_src[i] = g.A;
-        a_soff[i] = 0;
-        if (c < A_CHUNKS) {
-            const int r = c / A_CPR, kc = (c % A_CPR) * 4;
-            a_soff[i] = r * AK + kc;
+    for (int i = 0; i < W_IT; ++i) {
+        const int c = min(tid + i * C::NTH, W_CH - 1);
+        const int r = c / CPR, kc = (c % CPR) * 8;
+        const int n = n0 + r;
+        w_src[i] = static_cast<std::size_t>(n >> 6) * KT * 4096 + (n & 63) * 64 + kc;
+        w_off[i] = r * C::LDS + kc;
+    }
+    const bf16* x_src[X_IT];
+    int x_off[X_IT];
+    bool x_ok[X_IT];
+#pragma unroll
+    for (int i = 0; i < X_IT; ++i) {
+        const int c = tid + i * C::NTH;
+        x_ok[i] = false;
+        x_src[i] = g.X;
+        x_off[i] = 0;
+        if (c < X_CH) {
+            const int r = c / CPR, kc = (c % CPR) * 8;
+            x_off[i] = r * C::LDS + kc;
             if (r < rows) {
                 const int arow = g.a_rows ? g.a_rows[row0 + r] : row0 + r;
-                a_src[i] = g.A + static_cast<std::size_t>(arow) * g.lda + kbase + kc;
-                a_ok[i] = true;
+                x_src[i] = g.X + static_cast<std::size_t>(arow) * g.lda + kbase + kc;
+                x_ok[i] = true;
             } else {
 #pragma unroll
-                for (int s = 0; s < STAGES; ++s)
-                    *reinterpret_cast<float4*>(As + s * C::A_STAGE + a_soff[i]) = make_float4(0.f, 0.f, 0.f, 0.f);
+                for (int s = 0; s < C::ST; ++s)
+#pragma unroll
+                    for (int p = 0; p < TERMS; ++p)
+                        *reinterpret_cast<uint4*>(Xs + (s * TERMS + p) * C::X_STAGE + x_off[i]) = make_uint4(0, 0, 0, 0);
             }
         }
     }
 
     auto load_stage = [&](int stage, int kt) {
-        const int koff = kt * BK;
-        float* as = As + stage * C::A_STAGE;
+        const int kabs = kbase + kt * C::BK;
+        const std::size_t kofs = static_cast<std::size_t>(kabs >> 6) * 4096 + (kabs & 63);
+        bf16* ws = Ws + stage * C::W_STAGE;
 #pragma unroll
-        for (int i = 0; i < A_ITERS; ++i)
-            if (a_ok[i]) cp_async16(as + a_soff[i], a_src[i] + koff);
-        WT* ws = Ws + stage * C::W_STAGE;
-        const WT* wsrc = W + static_cast<std::size_t>(koff) * g.N;
+        for (int i = 0; i < W_IT; ++i) {
+            if ((W_CH % C::NTH) == 0 || tid + i * C::NTH < W_CH) cp_async16(ws + w_off[i], Wg + w_src[i] + kofs);
+        }
+        const int koff = kt * C::BK;
 #pragma unroll
-        for (int i = 0; i < W_ITERS; ++i) {
-            const int c = tid + i * NT;
-            if ((W_CHUNKS % NT) == 0 || c < W_CHUNKS) {
-                const int r = c / W_CPR, cc = (c % W_CPR) * W_EPC;
-                cp_async16(ws + r * WN + cc, wsrc + static_cast<std::size_t>(r) * g.N + cc);
+        for (int i = 0; i < X_IT; ++i) {
+            if (x_ok[i]) {
+#pragma unroll
+                for (int p = 0; p < TERMS; ++p)
+                    cp_async16(Xs + (stage * TERMS + p) * C::X_STAGE + x_off[i], x_src[i] + p * g.x_plane + koff);
             }
         }
     };
 
 #pragma unroll
-    for (int s = 0; s < STAGES - 1; ++s) {
+    for (int s = 0; s < C::ST - 1; ++s) {
         if (s < ktiles) load_stage(s, s);
         cp_async_commit();
     }
 
-    float acc[TM][TN];
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wn = warp % C::WN, wt = warp / C::WN;
+    float acc[C::MT][C::NT8][4];
 #pragma unroll
-    for (int i = 0; i < TM; ++i)
+    for (int i = 0; i < C::MT; ++i)
 #pragma unroll
-        for (int j = 0; j < TN; ++j) acc[i][j] = 0.f;
+        for (int j = 0; j < C::NT8; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.f;
 
-    const int tx = tid % TXN, ty = tid / TXN;
     for (int kt = 0; kt < ktiles; ++kt) {
-        cp_async_wait<STAGES - 2>();
+        cp_async_wait<C::ST - 2>();
         __syncthreads();
         {
-            const int nk = kt + STAGES - 1;
-            if (nk < ktiles) load_stage(nk % STAGES, nk);
+            const int nk = kt + C::ST - 1;
+            if (nk < ktiles) load_stage(nk % C::ST, nk);
             cp_async_commit();
         }
-        const float* as = As + (kt % STAGES) * C::A_STAGE;
-        const WT* ws = Ws + (kt % STAGES) * C::W_STAGE;
+        const int st = kt % C::ST;
+        const bf16* ws = Ws + st * C::W_STAGE;
+        const bf16* xs = Xs + st * TERMS * C::X_STAGE;
+        // Tensor-core accumulation truncates; accumulate each stage in a fresh
+        // register tile and fold it into acc with round-to-nearest FP32 adds.
+        float tmp[C::MT][C::NT8][4];
 #pragma unroll
-        for (int kk = 0; kk < BK; ++kk) {
-            float a[TM], b[TN];
+        for (int i = 0; i < C::MT; ++i)
 #pragma unroll
-            for (int i = 0; i < TM; ++i) a[i] = as[(ty + i * TYN) * AK + kk];
+            for (int j = 0; j < C::NT8; ++j)
 #pragma unroll
-            for (int j = 0; j < TN; j += 4) WLoad<WT>::load4(ws + kk * WN + tx * TN + j, &b[j]);
+                for (int q = 0; q < 4; ++q) tmp[i][j][q] = 0.f;
 #pragma unroll
-            for (int i = 0; i < TM; ++i)
+        for (int ks = 0; ks < C::BK / 16; ++ks) {
+            unsigned a[C::MT][4];
 #pragma unroll
-                for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+            for (int mt = 0; mt < C::MT; ++mt) {
+                const int row = wn * C::MT * 16 + mt * 16 + (lane & 15);
+                ldsm_x4(a[mt], ws + row * C::LDS + ks * 16 + (lane >> 4) * 8);
+            }
+            if constexpr (C::NT8 >= 2) {
+#pragma unroll
+                for (int j = 0; j < C::NT8; j += 2) {
+                    const int tok = wt * C::NT8 * 8 + (j + (lane >> 4)) * 8 + (lane & 7);
+                    const int col = ks * 16 + ((lane >> 3) & 1) * 8;
+#pragma unroll
+                    for (int p = 0; p < TERMS; ++p) {
+                        unsigned b[4];
+                        ldsm_x4(b, xs + p * C::X_STAGE + tok * C::LDS + col);
+#pragma unroll
+                        for (int mt = 0; mt < C::MT; ++mt) {
+                            mma_bf16(tmp[mt][j], a[mt], b[0], b[1]);
+                            mma_bf16(tmp[mt][j + 1], a[mt], b[2], b[3]);
+                        }
+                    }
+                }
+            } else {
+                const int tok = wt * 8 + (lane & 7);
+                const int col = ks * 16 + ((lane >> 3) & 1) * 8;
+#pragma unroll
+                for (int p = 0; p < TERMS; ++p) {
+                    unsigned b[2];
+                    ldsm_x2(b, xs + p * C::X_STAGE + tok * C::LDS + col);
+#pragma unroll
+                    for (int mt = 0; mt < C::MT; ++mt) mma_bf16(tmp[mt][0], a[mt], b[0], b[1]);
+                }
+            }
         }
+#pragma unroll
+        for (int i = 0; i < C::MT; ++i)
+#pragma unroll
+            for (int j = 0; j < C::NT8; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[i][j][q] = __fadd_rn(acc[i][j][q], tmp[i][j][q]);
     }
     cp_async_wait<0>();
+    __syncthreads();
 
-    float* P = g.P + static_cast<std::size_t>(blockIdx.z) * g.p_stride;
+    // stage the [token][n] tile through shared memory
+    float* Cs = reinterpret_cast<float*>(smem_raw);
+    const int gq = lane >> 2, tq = lane & 3;
 #pragma unroll
-    for (int i = 0; i < TM; ++i) {
-        const int r = ty + i * TYN;
-        if (r < rows) {
-            float* dst = P + static_cast<std::size_t>(row0 + r) * g.N + n0 + tx * TN;
+    for (int mt = 0; mt < C::MT; ++mt)
 #pragma unroll
-            for (int j = 0; j < TN; j += 4)
-                *reinterpret_cast<float4*>(dst + j) = make_float4(acc[i][j], acc[i][j + 1], acc[i][j + 2], acc[i][j + 3]);
+        for (int j = 0; j < C::NT8; ++j) {
+            const int nr = wn * C::MT * 16 + mt * 16 + gq;
+            const int tk = wt * C::NT8 * 8 + j * 8 + 2 * tq;
+            Cs[tk * C::EPI_LD + nr] = acc[mt][j][0];
+            Cs[(tk + 1) * C::EPI_LD + nr] = acc[mt][j][1];
+            Cs[tk * C::EPI_LD + nr + 8] = acc[mt][j][2];
+            Cs[(tk + 1) * C::EPI_LD + nr + 8] = acc[mt][j][3];
+        }
+    __syncthreads();
+    constexpr int C4 = C::BN / 4;
+    if (MODE == 0 || gridDim.z > 1) {
+        float* P = g.P + static_cast<std::size_t>(blockIdx.z) * g.p_stride + n0;
+        for (int idx = tid; idx < rows * C4; idx += C::NTH) {
+            const int tk = idx / C4, c4 = (idx % C4) * 4;
+            *reinterpret_cast<float4*>(P + static_cast<std::size_t>(row0 + tk) * g.N + c4) =
+                *reinterpret_cast<const float4*>(Cs + tk * C::EPI_LD + c4);
+        }
+    }
+    if (MODE == 1) {
+        if (gridDim.z > 1) {
+            __shared__ int s_last;
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) {
+                int* tk = g.tickets + blockIdx.y * gridDim.x + blockIdx.x;
+                const int prev = atomicAdd(tk, 1);
+                s_last = (prev == static_cast<int>(gridDim.z) - 1);
+                if (s_last) *tk = 0;
+            }
+            __syncthreads();
+            if (!s_last) return;
+            __threadfence();
+            for (int idx = tid; idx < rows * C4; idx += C::NTH) {
+                const int tk = idx / C4, c4 = (idx % C4) * 4;
+                const float* src = g.P + static_cast<std::size_t>(row0 + tk) * g.N + n0 + c4;
+                float4 a = __ldcg(reinterpret_cast<const float4*>(src));
+                for (int z = 1; z < static_cast<int>(gridDim.z); ++z) {
+                    const float4 b = __ldcg(reinterpret_cast<const float4*>(src + z * g.p_stride));
+                    a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+                }
+                *reinterpret_cast<float4*>(Cs + tk * C::EPI_LD + c4) = a;
+            }
+            __syncthreads();
+        }
+        // rows 16j..16j+7 are gate units 8j..8j+7, rows 16j+8..16j+15 the matching up units
+        constexpr int UNITS = C::BN / 2;
+        for (int idx = tid; idx < rows * UNITS; idx += C::NTH) {
+            const int tk = idx / UNITS, ul = idx % UNITS;
+            const int gc = (ul >> 3) * 16 + (ul & 7);
+            const float gv = Cs[tk * C::EPI_LD + gc];
+            const float uv = Cs[tk * C::EPI_LD + gc + 8];
+            const float a = gv / (1.0f + expf(-gv)) * uv;
+            split_store1(a, g.act + static_cast<std::size_t>(row0 + tk) * INTER + n0 / 2 + ul, ACT_PLANE);
         }
     }
 }
 
+// Tile configurations: <WN, WT, MT, NT8, BK, ST>
+using TcT8 = Tc<4, 1, 1, 1, 64, 3>;    // 64 rows x 8 tokens
+using TcT16 = Tc<4, 1, 1, 2, 64, 3>;   // 64 x 16
+using TcT32 = Tc<4, 1, 1, 4, 64, 3>;   // 64 x 32
+using TcT64 = Tc<4, 2, 1, 4, 32, 4>;   // 64 x 64
+using TcW64 = Tc<4, 2, 2, 4, 32, 3>;   // 128 x 64
+
 // ---------------------------------------------------------------------------
 // Row kernels (one block of 256 threads per 4096-wide row)
 // ---------------------------------------------------------------------------
-constexpr int RT = 256;  // threads per row kernel
+constexpr int RT = 256;
 constexpr int RV = HID / (RT * 4);  // float4 per thread = 4
 
-__device__ __forceinline__ void layer_norm_row(const float4 (&v)[RV], const float* __restrict__ w,
-                                               const float* __restrict__ b, float* __restrict__ out,
-                                               float* red) {
+// Layer norm of a register-resident row (result returned in v), written as bf16 planes.
+__device__ __forceinline__ void layer_norm_row(float4 (&v)[RV], const float* __restrict__ w,
+                                               const float* __restrict__ b, bf16* __restrict__ out, float* red) {
     float s = 0.f;
 #pragma unroll
     for (int i = 0; i < RV; ++i) s += (v[i].x + v[i].y) + (v[i].z + v[i].w);
@@ -268,61 +408,164 @@ __device__ __forceinline__ void layer_norm_row(const float4 (&v)[RV], const floa
         o.y = (v[i].y - mean) * inv * ww.y + bb.y;
         o.z = (v[i].z - mean) * inv * ww.z + bb.z;
         o.w = (v[i].w - mean) * inv * ww.w + bb.w;
-        *reinterpret_cast<float4*>(out + c) = o;
+        v[i] = o;
+        split_store4(o, out + c, XN_PLANE);
     }
 }
 
 __global__ void __launch_bounds__(RT) embed_ln_kernel(const Plan* __restrict__ plan, const float* __restrict__ E,
                                                       const float* __restrict__ w, const float* __restrict__ b,
-                                                      float* __restrict__ X, float* __restrict__ XN) {
+                                                      float* __restrict__ X, bf16* __restrict__ XN) {
     __shared__ float red[RT / 32];
     const int t = blockIdx.x;
     const float* src = E + static_cast<std::size_t>(plan->tok_id[t]) * HID;
+    const std::size_t o = static_cast<std::size_t>(t) * HID;
     float4 v[RV];
 #pragma unroll
     for (int i = 0; i < RV; ++i) {
         const int c = (threadIdx.x + i * RT) * 4;
         v[i] = *reinterpret_cast<const float4*>(src + c);
-        *reinterpret_cast<float4*>(X + static_cast<std::size_t>(t) * HID + c) = v[i];
+        *reinterpret_cast<float4*>(X + o + c) = v[i];
     }
-    layer_norm_row(v, w, b, XN + static_cast<std::size_t>(t) * HID, red);
+    layer_norm_row(v, w, b, XN + o, red);
 }
 
-// out = sum_s P[s][t] + bias + residual ; then layer norm
-__global__ void __launch_bounds__(RT) o_epilogue_ln_kernel(const float* __restrict__ P, int S, long long ps,
-                                                           const float* __restrict__ bias,
-                                                           const float* __restrict__ X,
-                                                           const float* __restrict__ lw, const float* __restrict__ lb,
-                                                           float* __restrict__ H, float* __restrict__ HN) {
+// h = (sum_s P[s][t] + bias) + x ; hn = LN(h) ; router logits ; routing. The
+// last block to finish groups all tokens by expert and builds the tile list.
+__global__ void __launch_bounds__(RT) o_epilogue_route_kernel(
+    const float* __restrict__ P, int S, long long ps, const float* __restrict__ bias, const float* __restrict__ X,
+    const float* __restrict__ lw, const float* __restrict__ lb, const float* __restrict__ gate,
+    float* __restrict__ H, bf16* __restrict__ HN, int2* __restrict__ exp_ids, int* __restrict__ counter, int bt,
+    int* __restrict__ assign_tok, int* __restrict__ tok_rows, int4* __restrict__ tiles, int* __restrict__ num_tiles) {
     __shared__ float red[RT / 32];
+    __shared__ float rl[RT / 32][NEXP];
+    __shared__ int s_last;
+    __shared__ int cnt[NEXP];
+    __shared__ int off[NEXP + 1];
     const int t = blockIdx.x;
+    const int T = gridDim.x;
+    const std::size_t o = static_cast<std::size_t>(t) * HID;
     float4 v[RV];
 #pragma unroll
     for (int i = 0; i < RV; ++i) {
         const int c = (threadIdx.x + i * RT) * 4;
-        float4 a = *reinterpret_cast<const float4*>(P + static_cast<std::size_t>(t) * HID + c);
+        float4 a = *reinterpret_cast<const float4*>(P + o + c);
         for (int s = 1; s < S; ++s) {
-            const float4 p = *reinterpret_cast<const float4*>(P + s * ps + static_cast<std::size_t>(t) * HID + c);
+            const float4 p = *reinterpret_cast<const float4*>(P + s * ps + o + c);
             a.x += p.x; a.y += p.y; a.z += p.z; a.w += p.w;
         }
         const float4 bb = *reinterpret_cast<const float4*>(bias + c);
-        const float4 r = *reinterpret_cast<const float4*>(X + static_cast<std::size_t>(t) * HID + c);
+        const float4 r = *reinterpret_cast<const float4*>(X + o + c);
         a.x = (a.x + bb.x) + r.x; a.y = (a.y + bb.y) + r.y; a.z = (a.z + bb.z) + r.z; a.w = (a.w + bb.w) + r.w;
         v[i] = a;
-        *reinterpret_cast<float4*>(H + static_cast<std::size_t>(t) * HID + c) = a;
+        *reinterpret_cast<float4*>(H + o + c) = a;
     }
-    layer_norm_row(v, lw, lb, HN + static_cast<std::size_t>(t) * HID, red);
+    layer_norm_row(v, lw, lb, HN + o, red);
+
+    // router logits (fp32)
+    float lg[NEXP];
+#pragma unroll
+    for (int e = 0; e < NEXP; ++e) {
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < RV; ++i) {
+            const int c = (threadIdx.x + i * RT) * 4;
+            const float4 gw = *reinterpret_cast<const float4*>(gate + static_cast<std::size_t>(e) * HID + c);
+            s += v[i].x * gw.x + v[i].y * gw.y + v[i].z * gw.z + v[i].w * gw.w;
+        }
+        lg[e] = warp_sum(s);
+    }
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) {
+#pragma unroll
+        for (int e = 0; e < NEXP; ++e) rl[w][e] = lg[e];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sc[NEXP];
+        for (int e = 0; e < NEXP; ++e) {
+            float score = 0.f;
+            for (int k = 0; k < RT / 32; ++k) score += rl[k][e];
+            const float rounded = floorf(fabsf(score) / mc26::ROUTER_SCORE_QUANTUM + 0.5f) * mc26::ROUTER_SCORE_QUANTUM;
+            sc[e] = score < 0.0f ? -rounded : rounded;
+        }
+        int first = -1;
+        float bv = -INFINITY;
+        for (int e = 0; e < NEXP; ++e)
+            if (first < 0 || sc[e] > bv + mc26::ROUTER_TIE_EPS) { first = e; bv = sc[e]; }
+        int second = -1;
+        bv = -INFINITY;
+        for (int e = 0; e < NEXP; ++e) {
+            if (e == first) continue;
+            if (second < 0 || sc[e] > bv + mc26::ROUTER_TIE_EPS) { second = e; bv = sc[e]; }
+        }
+        exp_ids[t] = make_int2(first, second);
+        __threadfence();
+        const int prev = atomicAdd(counter, 1);
+        s_last = (prev == T - 1);
+        if (s_last) *counter = 0;
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+
+    // grouping: warp w handles experts w and w + 8
+    for (int ee = 0; ee < 2; ++ee) {
+        const int e = w + ee * 8;
+        int c = 0;
+        for (int base = 0; base < T; base += 32) {
+            const int tt = base + lane;
+            bool pred = false;
+            if (tt < T) { const int2 id = __ldcg(&exp_ids[tt]); pred = (id.x == e) || (id.y == e); }
+            c += __popc(__ballot_sync(0xffffffffu, pred));
+        }
+        if (lane == 0) cnt[e] = c;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int oo = 0, n = 0;
+        for (int i = 0; i < NEXP; ++i) {
+            off[i] = oo;
+            for (int r = 0; r < cnt[i]; r += bt) tiles[n++] = make_int4(i, oo + r, min(bt, cnt[i] - r), 0);
+            oo += cnt[i];
+        }
+        off[NEXP] = oo;
+        *num_tiles = n;
+    }
+    __syncthreads();
+    for (int ee = 0; ee < 2; ++ee) {
+        const int e = w + ee * 8;
+        int running = off[e];
+        for (int base = 0; base < T; base += 32) {
+            const int tt = base + lane;
+            bool pred = false;
+            int which = 0;
+            if (tt < T) {
+                const int2 id = __ldcg(&exp_ids[tt]);
+                pred = (id.x == e) || (id.y == e);
+                which = (id.x == e) ? 0 : 1;
+            }
+            const unsigned mask = __ballot_sync(0xffffffffu, pred);
+            if (pred) {
+                const int row = running + __popc(mask & ((1u << lane) - 1u));
+                assign_tok[row] = tt;
+                tok_rows[2 * tt + which] = row;
+            }
+            running += __popc(mask);
+        }
+    }
 }
 
-// x = (0.5*e0 + 0.5*e1) + h ; then layer norm (next layer input norm or final norm)
+// x = (0.5*e0 + 0.5*e1) + h ; xn = LN(x) with the next layer's input norm (or the final norm)
 __global__ void __launch_bounds__(RT) moe_epilogue_ln_kernel(const float* __restrict__ P, int S, long long ps,
                                                              const int2* __restrict__ tok_rows,
                                                              const float* __restrict__ H,
                                                              const float* __restrict__ lw, const float* __restrict__ lb,
-                                                             float* __restrict__ X, float* __restrict__ XN) {
+                                                             float* __restrict__ X, bf16* __restrict__ XN) {
     __shared__ float red[RT / 32];
     const int t = blockIdx.x;
     const int2 rr = tok_rows[t];
+    const std::size_t o = static_cast<std::size_t>(t) * HID;
     float4 v[RV];
 #pragma unroll
     for (int i = 0; i < RV; ++i) {
@@ -335,89 +578,100 @@ __global__ void __launch_bounds__(RT) moe_epilogue_ln_kernel(const float* __rest
             a.x += p.x; a.y += p.y; a.z += p.z; a.w += p.w;
             b.x += q.x; b.y += q.y; b.z += q.z; b.w += q.w;
         }
-        const float4 h = *reinterpret_cast<const float4*>(H + static_cast<std::size_t>(t) * HID + c);
-        float4 o;
-        o.x = __fadd_rn(__fadd_rn(__fmul_rn(0.5f, a.x), __fmul_rn(0.5f, b.x)), h.x);
-        o.y = __fadd_rn(__fadd_rn(__fmul_rn(0.5f, a.y), __fmul_rn(0.5f, b.y)), h.y);
-        o.z = __fadd_rn(__fadd_rn(__fmul_rn(0.5f, a.z), __fmul_rn(0.5f, b.z)), h.z);
-        o.w = __fadd_rn(__fadd_rn(__fmul_rn(0.5f, a.w), __fmul_rn(0.5f, b.w)), h.w);
-        v[i] = o;
-        *reinterpret_cast<float4*>(X + static_cast<std::size_t>(t) * HID + c) = o;
+        const float4 h = *reinterpret_cast<const float4*>(H + o + c);
+        float4 r;
+        r.x = __fadd_rn(__fadd_rn(__fmul_rn(0.5f, a.x), __fmul_rn(0.5f, b.x)), h.x);
+        r.y = __fadd_rn(__fadd_rn(__fmul_rn(0.5f, a.y), __fmul_rn(0.5f, b.y)), h.y);
+        r.z = __fadd_rn(__fadd_rn(__fmul_rn(0.5f, a.z), __fmul_rn(0.5f, b.z)), h.z);
+        r.w = __fadd_rn(__fadd_rn(__fmul_rn(0.5f, a.w), __fmul_rn(0.5f, b.w)), h.w);
+        v[i] = r;
+        *reinterpret_cast<float4*>(X + o + c) = r;
     }
-    layer_norm_row(v, lw, lb, XN + static_cast<std::size_t>(t) * HID, red);
+    layer_norm_row(v, lw, lb, XN + o, red);
 }
 
 // ---------------------------------------------------------------------------
-// QKV bias + RoPE + KV cache write
+// Attention with the QKV epilogue fused in. Block = (sequence, kv head).
+// 1) reduce the QKV split-K partials of the new tokens for this kv head, add
+//    bias, apply RoPE to K and append K/V to the cache;
+// 2) every warp takes (query token, q head) pairs: builds q from the partials
+//    (bias + RoPE) and attends causally over the cached keys.
 // ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(256) qkv_epilogue_kernel(const float* __restrict__ P, int S, long long ps,
-                                                           const float* __restrict__ bias,
-                                                           const Plan* __restrict__ plan,
-                                                           const float2* __restrict__ rope,
-                                                           float* __restrict__ Q, float* __restrict__ kc,
-                                                           float* __restrict__ vc, int layer) {
-    const int t = blockIdx.x;
-    const int pos = plan->tok_pos[t];
-    const int slot = plan->tok_slot[t];
-    const float* p = P + static_cast<std::size_t>(t) * QKVDIM;
-    const std::size_t cache_off = ((static_cast<std::size_t>(slot) * NLAYER + layer) * MAX_POS + pos) * KVDIM;
-    auto colsum = [&](int col) {
-        float v = p[col];
-        for (int s = 1; s < S; ++s) v += p[s * ps + col];
-        return v + bias[col];
-    };
-    for (int idx = threadIdx.x; idx < 20 * 64 + KVDIM; idx += blockDim.x) {
-        if (idx < 20 * 64) {
-            const int head = idx >> 6, j = idx & 63;
-            const int col = head * HDIM + j;
-            const float x0 = colsum(col), x1 = colsum(col + 64);
-            const float2 cs = rope[pos * 64 + j];
-            const float y0 = x0 * cs.x - x1 * cs.y;
-            const float y1 = x1 * cs.x + x0 * cs.y;
-            if (head < NHEAD) {
-                Q[static_cast<std::size_t>(t) * QDIM + col] = y0;
-                Q[static_cast<std::size_t>(t) * QDIM + col + 64] = y1;
-            } else {
-                const int kcol = (head - NHEAD) * HDIM + j;
-                kc[cache_off + kcol] = y0;
-                kc[cache_off + kcol + 64] = y1;
-            }
-        } else {
-            const int i = idx - 20 * 64;
-            vc[cache_off + i] = colsum(QDIM + KVDIM + i);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Causal attention over the KV cache. Block = (sequence, kv head), warp = q head.
-// ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(128) attention_kernel(const Plan* __restrict__ plan, const float* __restrict__ Q,
-                                                        const float* __restrict__ kc, const float* __restrict__ vc,
-                                                        int layer, float* __restrict__ AO) {
+constexpr int AT = 256;
+__global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__ P, int S, long long ps,
+                                                       const float* __restrict__ bias,
+                                                       const Plan* __restrict__ plan,
+                                                       const float2* __restrict__ rope, float* __restrict__ kc,
+                                                       float* __restrict__ vc, int layer, bf16* __restrict__ AO) {
     __shared__ __align__(16) float Ks[MAX_POS][HDIM];
     __shared__ __align__(16) float Vs[MAX_POS][HDIM];
-    __shared__ float sc[4][MAX_POS];
+    __shared__ float sc[AT / 32][MAX_POS];
     const SeqDesc sd = plan->seq[blockIdx.x];
     const int g = blockIdx.y;
-    const int npos = sd.pos_begin + sd.n_tok;
     const std::size_t base = (static_cast<std::size_t>(sd.slot) * NLAYER + layer) * MAX_POS * KVDIM + g * HDIM;
-    for (int idx = threadIdx.x; idx < npos * 32; idx += blockDim.x) {
+    // cached positions
+    for (int idx = threadIdx.x; idx < sd.pos_begin * 32; idx += AT) {
         const int pp = idx >> 5, c = (idx & 31) * 4;
         *reinterpret_cast<float4*>(&Ks[pp][c]) = *reinterpret_cast<const float4*>(kc + base + pp * KVDIM + c);
         *reinterpret_cast<float4*>(&Vs[pp][c]) = *reinterpret_cast<const float4*>(vc + base + pp * KVDIM + c);
     }
+    // new positions: K pairs (j, j+64) and V
+    auto colsum = [&](int t, int col) {
+        const float* p = P + static_cast<std::size_t>(t) * QKVDIM + col;
+        float v = p[0];
+        for (int s = 1; s < S; ++s) v += p[s * ps];
+        return v + bias[col];
+    };
+    for (int idx = threadIdx.x; idx < sd.n_tok * 192; idx += AT) {
+        const int i = idx / 192, r = idx % 192;
+        const int t = sd.tok_begin + i, pos = sd.pos_begin + i;
+        if (r < 64) {
+            const int col = QDIM + g * HDIM + r;
+            const float x0 = colsum(t, col), x1 = colsum(t, col + 64);
+            const float2 cs = rope[pos * 64 + r];
+            const float y0 = x0 * cs.x - x1 * cs.y;
+            const float y1 = x1 * cs.x + x0 * cs.y;
+            Ks[pos][r] = y0;
+            Ks[pos][r + 64] = y1;
+            kc[base + pos * KVDIM + r] = y0;
+            kc[base + pos * KVDIM + r + 64] = y1;
+        } else {
+            const int d = r - 64;
+            const float v = colsum(t, QDIM + KVDIM + g * HDIM + d);
+            Vs[pos][d] = v;
+            vc[base + pos * KVDIM + d] = v;
+        }
+    }
     __syncthreads();
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int h = g * 4 + w;
     const float scale = sqrtf(static_cast<float>(HDIM));
-    for (int qi = 0; qi < sd.n_tok; ++qi) {
+    for (int pair = w; pair < sd.n_tok * 4; pair += AT / 32) {
+        const int qi = pair >> 2, h = g * 4 + (pair & 3);
         const int t = sd.tok_begin + qi;
-        const int nk = sd.pos_begin + qi + 1;
-        const float4 q = *reinterpret_cast<const float4*>(Q + static_cast<std::size_t>(t) * QDIM + h * HDIM + lane * 4);
+        const int pos = sd.pos_begin + qi;
+        const int nk = pos + 1;
+        // q for dims lane*4 .. lane*4+3 (bias + RoPE; partner dims live in lane ^ 16)
+        float q[4];
+        {
+            const float* p = P + static_cast<std::size_t>(t) * QKVDIM + h * HDIM + lane * 4;
+            float4 a = *reinterpret_cast<const float4*>(p);
+            for (int s = 1; s < S; ++s) {
+                const float4 b = *reinterpret_cast<const float4*>(p + s * ps);
+                a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+            }
+            const float4 bb = *reinterpret_cast<const float4*>(bias + h * HDIM + lane * 4);
+            const float x[4] = {a.x + bb.x, a.y + bb.y, a.z + bb.z, a.w + bb.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float partner = __shfl_xor_sync(0xffffffffu, x[k], 16);
+                const int j = (lane & 15) * 4 + k;
+                const float2 cs = rope[pos * 64 + j];
+                q[k] = lane < 16 ? x[k] * cs.x - partner * cs.y : x[k] * cs.x + partner * cs.y;
+            }
+        }
         for (int j = 0; j < nk; ++j) {
-            const float4 k = *reinterpret_cast<const float4*>(&Ks[j][lane * 4]);
-            float d = q.x * k.x + q.y * k.y + q.z * k.z + q.w * k.w;
+            const float4 k4 = *reinterpret_cast<const float4*>(&Ks[j][lane * 4]);
+            float d = q[0] * k4.x + q[1] * k4.y + q[2] * k4.z + q[3] * k4.w;
             d = warp_sum(d);
             if (lane == 0) sc[w][j] = d / scale;
         }
@@ -439,117 +693,9 @@ __global__ void __launch_bounds__(128) attention_kernel(const Plan* __restrict__
             const float4 v = *reinterpret_cast<const float4*>(&Vs[j][lane * 4]);
             o.x += pj * v.x; o.y += pj * v.y; o.z += pj * v.z; o.w += pj * v.w;
         }
-        *reinterpret_cast<float4*>(AO + static_cast<std::size_t>(t) * QDIM + h * HDIM + lane * 4) = o;
+        split_store4(o, AO + static_cast<std::size_t>(t) * QDIM + h * HDIM + lane * 4, AO_PLANE);
         __syncwarp();
     }
-}
-
-// ---------------------------------------------------------------------------
-// MoE routing (exact replica of the reference routing rule)
-// ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(512) router_kernel(const float* __restrict__ HN, const float* __restrict__ gate,
-                                                     int2* __restrict__ exp_ids) {
-    __shared__ float logit[NEXP];
-    const int t = blockIdx.x;
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const float* x = HN + static_cast<std::size_t>(t) * HID;
-    const float* gw = gate + static_cast<std::size_t>(w) * HID;
-    float s = 0.f;
-#pragma unroll 8
-    for (int i = 0; i < HID / 128; ++i) {
-        const int c = i * 128 + lane * 4;
-        const float4 a = *reinterpret_cast<const float4*>(x + c);
-        const float4 b = *reinterpret_cast<const float4*>(gw + c);
-        s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-    }
-    s = warp_sum(s);
-    if (lane == 0) logit[w] = s;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float sc[NEXP];
-        for (int e = 0; e < NEXP; ++e) {
-            const float score = logit[e];
-            const float rounded = floorf(fabsf(score) / mc26::ROUTER_SCORE_QUANTUM + 0.5f) * mc26::ROUTER_SCORE_QUANTUM;
-            sc[e] = score < 0.0f ? -rounded : rounded;
-        }
-        int first = -1;
-        float bv = -INFINITY;
-        for (int e = 0; e < NEXP; ++e) {
-            if (first < 0 || sc[e] > bv + mc26::ROUTER_TIE_EPS) { first = e; bv = sc[e]; }
-        }
-        int second = -1;
-        bv = -INFINITY;
-        for (int e = 0; e < NEXP; ++e) {
-            if (e == first) continue;
-            if (second < 0 || sc[e] > bv + mc26::ROUTER_TIE_EPS) { second = e; bv = sc[e]; }
-        }
-        exp_ids[t] = make_int2(first, second);
-    }
-}
-
-// Groups token->expert assignments by expert (stable in token order) and
-// builds the row-tile list for the grouped expert GEMMs.
-__global__ void __launch_bounds__(512) group_kernel(int T, const int2* __restrict__ exp_ids, int bm,
-                                                   int* __restrict__ assign_tok, int* __restrict__ tok_rows,
-                                                   int4* __restrict__ tiles, int* __restrict__ num_tiles) {
-    __shared__ int cnt[NEXP];
-    __shared__ int off[NEXP + 1];
-    const int e = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int c = 0;
-    for (int base = 0; base < T; base += 32) {
-        const int t = base + lane;
-        bool pred = false;
-        if (t < T) { const int2 id = exp_ids[t]; pred = (id.x == e) || (id.y == e); }
-        c += __popc(__ballot_sync(0xffffffffu, pred));
-    }
-    if (lane == 0) cnt[e] = c;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        int o = 0, n = 0;
-        for (int i = 0; i < NEXP; ++i) {
-            off[i] = o;
-            for (int r = 0; r < cnt[i]; r += bm) tiles[n++] = make_int4(i, o + r, min(bm, cnt[i] - r), 0);
-            o += cnt[i];
-        }
-        off[NEXP] = o;
-        *num_tiles = n;
-    }
-    __syncthreads();
-    int running = off[e];
-    for (int base = 0; base < T; base += 32) {
-        const int t = base + lane;
-        bool pred = false;
-        int which = 0;
-        if (t < T) {
-            const int2 id = exp_ids[t];
-            pred = (id.x == e) || (id.y == e);
-            which = (id.x == e) ? 0 : 1;
-        }
-        const unsigned mask = __ballot_sync(0xffffffffu, pred);
-        if (pred) {
-            const int row = running + __popc(mask & ((1u << lane) - 1u));
-            assign_tok[row] = t;
-            tok_rows[2 * t + which] = row;
-        }
-        running += __popc(mask);
-    }
-}
-
-// act[row][i] = silu(gate) * up, from the interleaved (gate, up) partial sums.
-__global__ void __launch_bounds__(224) w13_epilogue_kernel(const float* __restrict__ P, int S, long long ps,
-                                                           float* __restrict__ act) {
-    const int row = blockIdx.x;
-    const int i = threadIdx.x * 2;  // two units per thread
-    const float* p = P + static_cast<std::size_t>(row) * (2 * INTER) + 2 * i;
-    float4 a = *reinterpret_cast<const float4*>(p);
-    for (int s = 1; s < S; ++s) {
-        const float4 q = *reinterpret_cast<const float4*>(p + s * ps);
-        a.x += q.x; a.y += q.y; a.z += q.z; a.w += q.w;
-    }
-    const float g0 = a.x, u0 = a.y, g1 = a.z, u1 = a.w;
-    const float s0 = g0 / (1.0f + expf(-g0));
-    const float s1 = g1 / (1.0f + expf(-g1));
-    *reinterpret_cast<float2*>(act + static_cast<std::size_t>(row) * INTER + i) = make_float2(s0 * u0, s1 * u1);
 }
 
 // logits = sum_s P + bias -> device copy + mapped host destination
@@ -601,71 +747,57 @@ __global__ void __launch_bounds__(1024) argmax_kernel(const float* __restrict__ 
 }
 
 // ---------------------------------------------------------------------------
-// Load-time conversion: dst[k*ldd + col_off + r*col_stride] = src[r*K + k]
-// ---------------------------------------------------------------------------
-template <typename T> __device__ __forceinline__ T from_float(float v);
-template <> __device__ __forceinline__ float from_float<float>(float v) { return v; }
-template <> __device__ __forceinline__ __half from_float<__half>(float v) { return __float2half_rn(v); }
-template <> __device__ __forceinline__ __nv_bfloat16 from_float<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
-
-template <typename T>
-__global__ void transpose_convert_kernel(const float* __restrict__ src, int rows, int K, T* __restrict__ dst,
-                                         long long ldd, int col_off, int col_stride) {
-    __shared__ float tile[32][33];
-    const int k0 = blockIdx.x * 32, r0 = blockIdx.y * 32;
-    for (int i = threadIdx.y; i < 32; i += blockDim.y) {
-        const int r = r0 + i, k = k0 + threadIdx.x;
-        tile[i][threadIdx.x] = (r < rows && k < K) ? src[static_cast<std::size_t>(r) * K + k] : 0.f;
-    }
-    __syncthreads();
-    for (int i = threadIdx.y; i < 32; i += blockDim.y) {
-        const int k = k0 + i, r = r0 + threadIdx.x;
-        if (r < rows && k < K)
-            dst[static_cast<std::size_t>(k) * ldd + col_off + static_cast<std::size_t>(r) * col_stride] =
-                from_float<T>(tile[threadIdx.x][i]);
-    }
-}
-
-// ---------------------------------------------------------------------------
 // GEMM dispatch
 // ---------------------------------------------------------------------------
-template <typename WT, int BM, int BN, int BK, int TM, int TN, int ST>
-void set_gemm_attr() {
-    using C = GemmCfg<WT, BM, BN, BK, TM, TN, ST>;
-    CK(cudaFuncSetAttribute(gemm_kernel<WT, BM, BN, BK, TM, TN, ST>,
-                            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(C::SMEM)));
+template <class C>
+void set_tc_attr() {
+    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+}
+void set_all_tc_attrs() {
+    set_tc_attr<TcT8>();
+    set_tc_attr<TcT16>();
+    set_tc_attr<TcT32>();
+    set_tc_attr<TcT64>();
+    set_tc_attr<TcW64>();
 }
 
-template <typename WT>
-void set_all_gemm_attrs() {
-    set_gemm_attr<WT, 16, 64, 32, 1, 4, 4>();
-    set_gemm_attr<WT, 32, 64, 32, 2, 4, 4>();
-    set_gemm_attr<WT, 64, 64, 32, 4, 4, 3>();
-    set_gemm_attr<WT, 128, 128, 16, 8, 8, 3>();
-}
+enum class Cfg { T8, T16, T32, T64, W64 };
 
-template <typename WT, int BM, int BN, int BK, int TM, int TN, int ST>
-void launch_gemm(const GemmArgs& a, int grid_y, int splits, cudaStream_t st) {
-    using C = GemmCfg<WT, BM, BN, BK, TM, TN, ST>;
-    dim3 grid(a.N / BN, grid_y, splits);
-    gemm_kernel<WT, BM, BN, BK, TM, TN, ST><<<grid, C::NT, C::SMEM, st>>>(a);
-}
-
-template <typename WT>
-void dispatch_gemm(int bm, const GemmArgs& a, int grid_y_tiles, int splits, cudaStream_t st) {
-    switch (bm) {
-    case 16: launch_gemm<WT, 16, 64, 32, 1, 4, 4>(a, grid_y_tiles, splits, st); break;
-    case 32: launch_gemm<WT, 32, 64, 32, 2, 4, 4>(a, grid_y_tiles, splits, st); break;
-    case 64: launch_gemm<WT, 64, 64, 32, 4, 4, 3>(a, grid_y_tiles, splits, st); break;
-    default: launch_gemm<WT, 128, 128, 16, 8, 8, 3>(a, grid_y_tiles, splits, st); break;
+struct CfgInfo { int bn, bt, bk; };
+CfgInfo cfg_info(Cfg c) {
+    switch (c) {
+    case Cfg::T8: return {TcT8::BN, TcT8::BT, TcT8::BK};
+    case Cfg::T16: return {TcT16::BN, TcT16::BT, TcT16::BK};
+    case Cfg::T32: return {TcT32::BN, TcT32::BT, TcT32::BK};
+    case Cfg::T64: return {TcT64::BN, TcT64::BT, TcT64::BK};
+    default: return {TcW64::BN, TcW64::BT, TcW64::BK};
     }
 }
 
-int pick_bm(int rows_per_group, int N) {
-    if (rows_per_group <= 16) return 16;
-    if (rows_per_group <= 32) return 32;
-    if (rows_per_group <= 64 || (N % 128) != 0) return 64;
-    return 128;
+Cfg pick_cfg(int rows_per_group, int N) {
+    if (rows_per_group <= 8) return Cfg::T8;
+    if (rows_per_group <= 16) return Cfg::T16;
+    if (rows_per_group <= 32) return Cfg::T32;
+    if (rows_per_group <= 96 || (N % 128) != 0) return Cfg::T64;
+    return Cfg::W64;
+}
+
+template <class C>
+void launch_tc(int mode, const TcArgs& a, int grid_y, int splits, cudaStream_t st) {
+    dim3 grid(a.N / C::BN, grid_y, splits);
+    if (mode == 0) tc_gemm_kernel<C, 0><<<grid, C::NTH, C::SMEM, st>>>(a);
+    else tc_gemm_kernel<C, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
+}
+
+void dispatch_tc(Cfg c, int mode, const TcArgs& a, int grid_y, int splits, cudaStream_t st) {
+    switch (c) {
+    case Cfg::T8: launch_tc<TcT8>(mode, a, grid_y, splits, st); break;
+    case Cfg::T16: launch_tc<TcT16>(mode, a, grid_y, splits, st); break;
+    case Cfg::T32: launch_tc<TcT32>(mode, a, grid_y, splits, st); break;
+    case Cfg::T64: launch_tc<TcT64>(mode, a, grid_y, splits, st); break;
+    default: launch_tc<TcW64>(mode, a, grid_y, splits, st); break;
+    }
 }
 
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
@@ -675,14 +807,12 @@ std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a;
 // ---------------------------------------------------------------------------
 // GpuModel
 // ---------------------------------------------------------------------------
-GpuModel::GpuModel(int device, WFmt fmt, int kv_slots) : device_(device), fmt_(fmt), kv_slots_(kv_slots) {
+GpuModel::GpuModel(int device, int kv_slots) : device_(device), kv_slots_(kv_slots) {
     CK(cudaSetDevice(device_));
     CK(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
     CK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming));
-    if (fmt_ == WFmt::F32) set_all_gemm_attrs<float>();
-    else if (fmt_ == WFmt::F16) set_all_gemm_attrs<__half>();
-    else set_all_gemm_attrs<__nv_bfloat16>();
+    set_all_tc_attrs();
     allocate();
 }
 
@@ -696,31 +826,32 @@ GpuModel::~GpuModel() {
     cudaFree(d_plan_);
     cudaFreeHost(h_plan_);
     cudaFreeHost(h_next_);
-    cudaFree(x_); cudaFree(xn_); cudaFree(h_); cudaFree(hn_);
-    cudaFree(q_); cudaFree(ao_); cudaFree(act_); cudaFree(part_); cudaFree(logits_);
+    cudaFree(x_); cudaFree(h_);
+    cudaFree(xn_); cudaFree(hn_); cudaFree(ao_); cudaFree(act_);
+    cudaFree(tickets_); cudaFree(group_ctr_);
+    cudaFree(part_); cudaFree(logits_);
     cudaFree(exp_ids_); cudaFree(tok_rows_); cudaFree(assign_tok_); cudaFree(tiles_); cudaFree(num_tiles_);
     cudaEventDestroy(done_);
     cudaStreamDestroy(stream_);
 }
 
 void GpuModel::allocate() {
-    const std::size_t ws = fmt_ == WFmt::F32 ? 4 : 2;
     std::size_t off = 0;
     auto take = [&](std::size_t bytes) { const std::size_t o = off; off = align_up(off + bytes, 256); return o; };
     const std::size_t o_embed = take(static_cast<std::size_t>(VOCAB) * HID * 4);
     const std::size_t o_norm_w = take(HID * 4), o_norm_b = take(HID * 4);
-    const std::size_t o_lm_w = take(static_cast<std::size_t>(VOCAB) * HID * ws);
+    const std::size_t o_lm_w = take(static_cast<std::size_t>(VOCAB) * HID * 2);
     const std::size_t o_lm_b = take(VOCAB * 4);
     struct LO { std::size_t ln[4], wqkv, bqkv, wo, bo, gate, w13, w2; } lo[NLAYER];
     for (int l = 0; l < NLAYER; ++l) {
         for (int i = 0; i < 4; ++i) lo[l].ln[i] = take(HID * 4);
-        lo[l].wqkv = take(static_cast<std::size_t>(HID) * QKVDIM * ws);
+        lo[l].wqkv = take(static_cast<std::size_t>(HID) * QKVDIM * 2);
         lo[l].bqkv = take(QKVDIM * 4);
-        lo[l].wo = take(static_cast<std::size_t>(QDIM) * HID * ws);
+        lo[l].wo = take(static_cast<std::size_t>(QDIM) * HID * 2);
         lo[l].bo = take(HID * 4);
         lo[l].gate = take(static_cast<std::size_t>(NEXP) * HID * 4);
-        lo[l].w13 = take(static_cast<std::size_t>(NEXP) * HID * 2 * INTER * ws);
-        lo[l].w2 = take(static_cast<std::size_t>(NEXP) * INTER * HID * ws);
+        lo[l].w13 = take(static_cast<std::size_t>(NEXP) * HID * 2 * INTER * 2);
+        lo[l].w2 = take(static_cast<std::size_t>(NEXP) * INTER * HID * 2);
     }
     arena_bytes_ = off;
     CK(cudaMalloc(&arena_, arena_bytes_));
@@ -728,7 +859,7 @@ void GpuModel::allocate() {
     embed_ = reinterpret_cast<float*>(b + o_embed);
     norm_w_ = reinterpret_cast<float*>(b + o_norm_w);
     norm_b_ = reinterpret_cast<float*>(b + o_norm_b);
-    lm_w_ = b + o_lm_w;
+    lm_w_ = reinterpret_cast<bf16*>(b + o_lm_w);
     lm_b_ = reinterpret_cast<float*>(b + o_lm_b);
     for (int l = 0; l < NLAYER; ++l) {
         LayerPtrs& L = layers_[l];
@@ -736,13 +867,13 @@ void GpuModel::allocate() {
         L.ln1_b = reinterpret_cast<float*>(b + lo[l].ln[1]);
         L.ln2_w = reinterpret_cast<float*>(b + lo[l].ln[2]);
         L.ln2_b = reinterpret_cast<float*>(b + lo[l].ln[3]);
-        L.wqkv = b + lo[l].wqkv;
+        L.wqkv = reinterpret_cast<bf16*>(b + lo[l].wqkv);
         L.bqkv = reinterpret_cast<float*>(b + lo[l].bqkv);
-        L.wo = b + lo[l].wo;
+        L.wo = reinterpret_cast<bf16*>(b + lo[l].wo);
         L.bo = reinterpret_cast<float*>(b + lo[l].bo);
         L.gate = reinterpret_cast<float*>(b + lo[l].gate);
-        L.w13 = b + lo[l].w13;
-        L.w2 = b + lo[l].w2;
+        L.w13 = reinterpret_cast<bf16*>(b + lo[l].w13);
+        L.w2 = reinterpret_cast<bf16*>(b + lo[l].w2);
     }
 
     const std::size_t kv_elems = static_cast<std::size_t>(kv_slots_) * NLAYER * MAX_POS * KVDIM;
@@ -764,85 +895,82 @@ void GpuModel::allocate() {
     CK(cudaMalloc(&d_plan_, sizeof(Plan)));
     CK(cudaHostAlloc(reinterpret_cast<void**>(&h_next_), R_MAX * sizeof(int), cudaHostAllocMapped | cudaHostAllocPortable));
 
-    CK(cudaMalloc(&x_, static_cast<std::size_t>(T_MAX) * HID * 4));
-    CK(cudaMalloc(&xn_, static_cast<std::size_t>(T_MAX) * HID * 4));
-    CK(cudaMalloc(&h_, static_cast<std::size_t>(T_MAX) * HID * 4));
-    CK(cudaMalloc(&hn_, static_cast<std::size_t>(T_MAX) * HID * 4));
-    CK(cudaMalloc(&q_, static_cast<std::size_t>(T_MAX) * QDIM * 4));
-    CK(cudaMalloc(&ao_, static_cast<std::size_t>(T_MAX) * QDIM * 4));
-    CK(cudaMalloc(&act_, static_cast<std::size_t>(2 * T_MAX) * INTER * 4));
-    part_cap_ = static_cast<std::size_t>(2 * T_MAX) * HID * 2;
+    const std::size_t T = T_MAX;
+    CK(cudaMalloc(&x_, T * HID * 4));
+    CK(cudaMalloc(&h_, T * HID * 4));
+    CK(cudaMalloc(&xn_, TERMS * XN_PLANE * 2));
+    CK(cudaMalloc(&hn_, TERMS * XN_PLANE * 2));
+    CK(cudaMalloc(&ao_, TERMS * AO_PLANE * 2));
+    CK(cudaMalloc(&act_, TERMS * ACT_PLANE * 2));
+    CK(cudaMalloc(&tickets_, TICKETS * sizeof(int)));
+    CK(cudaMemset(tickets_, 0, TICKETS * sizeof(int)));
+    CK(cudaMalloc(&group_ctr_, sizeof(int)));
+    CK(cudaMemset(group_ctr_, 0, sizeof(int)));
+    part_cap_ = 2 * T * HID * 2;
     CK(cudaMalloc(&part_, part_cap_ * 4));
     CK(cudaMalloc(&logits_, static_cast<std::size_t>(R_MAX) * VOCAB * 4));
-    CK(cudaMalloc(&exp_ids_, T_MAX * sizeof(int2)));
-    CK(cudaMalloc(&tok_rows_, T_MAX * sizeof(int2)));
-    CK(cudaMalloc(&assign_tok_, 2 * T_MAX * sizeof(int)));
-    CK(cudaMalloc(&tiles_, (2 * T_MAX + NEXP) * sizeof(int4)));
+    CK(cudaMalloc(&exp_ids_, T * sizeof(int2)));
+    CK(cudaMalloc(&tok_rows_, T * sizeof(int2)));
+    CK(cudaMalloc(&assign_tok_, 2 * T * sizeof(int)));
+    CK(cudaMalloc(&tiles_, (2 * T + NEXP) * sizeof(int4)));
     CK(cudaMalloc(&num_tiles_, sizeof(int)));
 }
 
-void GpuModel::gemm(const float* A, int lda, const int* a_rows, int M, const void* W, long long w_stride_e,
-                    int N, int K, const int4* tiles, const int* num_tiles, int max_tiles, int bm,
+void GpuModel::gemm(int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W,
+                    long long w_stride_e, int N, int K, const int4* tiles, const int* num_tiles, int rows_per_group,
                     int rows_total, int& splits) {
-    const int bn = bm == 128 ? 128 : 64;
-    const int bk = bm == 128 ? 16 : 32;
-    const int grid_y = tiles ? max_tiles : (M + bm - 1) / bm;
-    // expected number of active row tiles
-    const int active_y = tiles ? std::min(max_tiles, NEXP) : grid_y;
-    const int base = (N / bn) * active_y;
+    const Cfg cfg = pick_cfg(rows_per_group, N);
+    const CfgInfo ci = cfg_info(cfg);
+    const int grid_y = tiles ? (rows_total + ci.bt - 1) / ci.bt + NEXP : (M + ci.bt - 1) / ci.bt;
+    // expected number of active row tiles (grouped: about one per active expert)
+    const int active_y = tiles ? std::max(1, std::min(NEXP, rows_total)) : grid_y;
+    const int base = (N / ci.bn) * active_y;
     int s = 1;
-    while (base * s < 2 * num_sms_ && (K % (2 * s * bk)) == 0 && K / (2 * s) >= 128 &&
+    while (base * s < 2 * num_sms_ && (K % (2 * s * ci.bk)) == 0 && K / (2 * s) >= 256 &&
            static_cast<std::size_t>(2 * s) * rows_total * N <= part_cap_)
         s *= 2;
+    if (mode == 1 && (N / ci.bn) * grid_y > TICKETS) s = 1;
     splits = s;
-    GemmArgs a;
-    a.A = A; a.lda = lda; a.a_rows = a_rows; a.M = M;
+    TcArgs a;
+    a.X = X; a.lda = lda; a.a_rows = a_rows; a.M = M;
+    a.x_plane = lda == HID ? XN_PLANE : (lda == QDIM ? AO_PLANE : ACT_PLANE);
     a.W = W; a.w_stride_e = w_stride_e; a.N = N; a.K = K; a.k_chunk = K / s;
     a.P = part_; a.p_stride = static_cast<long long>(rows_total) * N;
     a.tiles = tiles; a.num_tiles = num_tiles;
-    if (fmt_ == WFmt::F32) dispatch_gemm<float>(bm, a, grid_y, s, stream_);
-    else if (fmt_ == WFmt::F16) dispatch_gemm<__half>(bm, a, grid_y, s, stream_);
-    else dispatch_gemm<__nv_bfloat16>(bm, a, grid_y, s, stream_);
+    a.act = act_; a.tickets = tickets_;
+    dispatch_tc(cfg, mode, a, grid_y, s, stream_);
 }
 
 void GpuModel::launch() {
     const int T = h_plan_->T, R = h_plan_->R;
     if (T <= 0 || T > T_MAX || R <= 0 || R > R_MAX) throw std::runtime_error("invalid iteration plan");
-    last_T_ = T;
-    last_R_ = R;
     CK(cudaMemcpyAsync(d_plan_, h_plan_, sizeof(Plan), cudaMemcpyHostToDevice, stream_));
     embed_ln_kernel<<<T, RT, 0, stream_>>>(d_plan_, embed_, layers_[0].ln1_w, layers_[0].ln1_b, x_, xn_);
-    const int bm_dense = pick_bm(T, 64);
-    const int bm_dense_qkv = pick_bm(T, QKVDIM);
-    const int bm_moe = pick_bm((2 * T + NEXP - 1) / NEXP, 2 * INTER);
-    const int bm_moe2 = bm_moe == 128 ? 128 : bm_moe;
-    const int max_tiles = (2 * T + bm_moe - 1) / bm_moe + NEXP;
+    const int moe_rows = (2 * T + NEXP - 1) / NEXP;
+    const CfgInfo moe_ci = cfg_info(pick_cfg(moe_rows, 2 * INTER));
     for (int l = 0; l < NLAYER; ++l) {
         const LayerPtrs& L = layers_[l];
         int s = 1;
-        gemm(xn_, HID, nullptr, T, L.wqkv, 0, QKVDIM, HID, nullptr, nullptr, 0, bm_dense_qkv, T, s);
-        qkv_epilogue_kernel<<<T, 256, 0, stream_>>>(part_, s, static_cast<long long>(T) * QKVDIM, L.bqkv, d_plan_,
-                                                     rope_, q_, kcache_, vcache_, l);
-        attention_kernel<<<dim3(R, NKV), 128, 0, stream_>>>(d_plan_, q_, kcache_, vcache_, l, ao_);
-        gemm(ao_, QDIM, nullptr, T, L.wo, 0, HID, QDIM, nullptr, nullptr, 0, pick_bm(T, HID), T, s);
-        o_epilogue_ln_kernel<<<T, RT, 0, stream_>>>(part_, s, static_cast<long long>(T) * HID, L.bo, x_, L.ln2_w,
-                                                     L.ln2_b, h_, hn_);
-        router_kernel<<<T, 512, 0, stream_>>>(hn_, L.gate, exp_ids_);
-        group_kernel<<<1, 512, 0, stream_>>>(T, exp_ids_, bm_moe, assign_tok_, reinterpret_cast<int*>(tok_rows_),
-                                             tiles_, num_tiles_);
-        gemm(hn_, HID, assign_tok_, 2 * T, L.w13, static_cast<long long>(HID) * 2 * INTER, 2 * INTER, HID, tiles_,
-             num_tiles_, max_tiles, bm_moe, 2 * T, s);
-        w13_epilogue_kernel<<<2 * T, 224, 0, stream_>>>(part_, s, static_cast<long long>(2 * T) * 2 * INTER, act_);
-        gemm(act_, INTER, nullptr, 2 * T, L.w2, static_cast<long long>(INTER) * HID, HID, INTER, tiles_, num_tiles_,
-             max_tiles, bm_moe2, 2 * T, s);
+        gemm(0, xn_, HID, nullptr, T, L.wqkv, 0, QKVDIM, HID, nullptr, nullptr, T, T, s);
+        attention_kernel<<<dim3(R, NKV), AT, 0, stream_>>>(part_, s, static_cast<long long>(T) * QKVDIM, L.bqkv,
+                                                          d_plan_, rope_, kcache_, vcache_, l, ao_);
+        gemm(0, ao_, QDIM, nullptr, T, L.wo, 0, HID, QDIM, nullptr, nullptr, T, T, s);
+        o_epilogue_route_kernel<<<T, RT, 0, stream_>>>(part_, s, static_cast<long long>(T) * HID, L.bo, x_, L.ln2_w,
+                                                        L.ln2_b, L.gate, h_, hn_, exp_ids_, group_ctr_, moe_ci.bt,
+                                                        assign_tok_, reinterpret_cast<int*>(tok_rows_), tiles_,
+                                                        num_tiles_);
+        gemm(1, hn_, HID, assign_tok_, 2 * T, L.w13, static_cast<long long>(HID) * 2 * INTER, 2 * INTER, HID,
+             tiles_, num_tiles_, moe_rows, 2 * T, s);
+        gemm(0, act_, INTER, nullptr, 2 * T, L.w2, static_cast<long long>(INTER) * HID, HID, INTER, tiles_,
+             num_tiles_, moe_rows, 2 * T, s);
         const float* nw = l + 1 < NLAYER ? layers_[l + 1].ln1_w : norm_w_;
         const float* nb = l + 1 < NLAYER ? layers_[l + 1].ln1_b : norm_b_;
         moe_epilogue_ln_kernel<<<T, RT, 0, stream_>>>(part_, s, static_cast<long long>(2 * T) * HID, tok_rows_, h_,
                                                        nw, nb, x_, xn_);
     }
-    (void)bm_dense;
     int s = 1;
-    gemm(xn_, HID, reinterpret_cast<const int*>(reinterpret_cast<const char*>(d_plan_) + offsetof(Plan, last_tok)), R, lm_w_, 0, VOCAB, HID, nullptr, nullptr, 0, pick_bm(R, VOCAB), R, s);
+    const int* last_tok = reinterpret_cast<const int*>(reinterpret_cast<const char*>(d_plan_) + offsetof(Plan, last_tok));
+    gemm(0, xn_, HID, last_tok, R, lm_w_, 0, VOCAB, HID, nullptr, nullptr, R, R, s);
     lm_epilogue_kernel<<<dim3((VOCAB + 255) / 256, R), 256, 0, stream_>>>(part_, s, static_cast<long long>(R) * VOCAB,
                                                                           lm_b_, d_plan_, logits_);
     argmax_kernel<<<R, 1024, 0, stream_>>>(logits_, h_next_);
@@ -856,141 +984,153 @@ const int* GpuModel::wait() {
 }
 
 // ---------------------------------------------------------------------------
-// Weight loading (shared by all local GPUs)
+// Weight loading (shared by all local GPUs). FP32 tensors are read from the
+// checkpoint, converted to BF16 (round-to-nearest-even; exact for this
+// checkpoint) and rearranged into 64x64 tiles on the host, then copied to
+// every local GPU.
 // ---------------------------------------------------------------------------
 namespace {
+
+std::atomic<unsigned long long> g_inexact{0};
+
+inline std::uint16_t to_bf16_bits(float f) {
+    std::uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0xffffu) != 0) g_inexact.fetch_add(1, std::memory_order_relaxed);
+    const std::uint32_t rounding = 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<std::uint16_t>((u + rounding) >> 16);
+}
+
+// Writes source row r (K floats) as destination row dr of a tiled [*][K] matrix.
+inline void put_row_tiled(std::uint16_t* dst, int dr, const float* src, int K) {
+    const int KT = K / 64;
+    std::uint16_t* base = dst + static_cast<std::size_t>(dr >> 6) * KT * 4096 + (dr & 63) * 64;
+    for (int kt = 0; kt < KT; ++kt)
+        for (int k = 0; k < 64; ++k) base[static_cast<std::size_t>(kt) * 4096 + k] = to_bf16_bits(src[kt * 64 + k]);
+}
+
 struct Job {
-    std::string name;
-    std::size_t row0, rows, K;   // source rows [row0, row0+rows) of a [*, K] tensor
-    bool transpose;
-    // destination: per-model pointer resolver
-    std::function<char*(GpuModel*)> dst;  // raw: destination address; transpose: base of [K][ldd]
-    long long ldd;
-    int col_off, col_stride;
+    std::function<std::size_t(const ModelLoader&, float* scratch, void* out)> produce;  // returns bytes
+    std::function<char*(GpuModel*)> dst;
 };
+
 }  // namespace
 
 void GpuModel::load_all(const ModelLoader& loader, const std::vector<GpuModel*>& models) {
     std::vector<Job> jobs;
-    const std::size_t CH_ROWS_BIG = 2048;  // rows per chunk for vocab-sized tensors
-    auto raw = [&](const std::string& name, std::function<char*(GpuModel*)> dst) {
+    const std::size_t MAX_FLOATS = 2048 * HID;  // 8M floats = 32 MB per job
+
+    auto add_f32 = [&](const std::string& name, std::size_t first, std::size_t count,
+                       std::function<char*(GpuModel*)> dst) {
         Job j;
-        j.name = name; j.row0 = 0; j.rows = loader.elements(name); j.K = 1; j.transpose = false;
-        j.dst = std::move(dst); j.ldd = 0; j.col_off = 0; j.col_stride = 1;
+        j.produce = [name, first, count](const ModelLoader& ld, float*, void* out) {
+            ld.read_range(name, first, count, static_cast<float*>(out));
+            return count * 4;
+        };
+        j.dst = std::move(dst);
         jobs.push_back(std::move(j));
     };
-    auto tr = [&](const std::string& name, std::size_t rows, std::size_t K, std::function<char*(GpuModel*)> dst,
-                  long long ldd, int col_off, int col_stride, std::size_t row0 = 0) {
+    // rows [r0, r0+n) of a [*][K] fp32 tensor -> rows [dr0, dr0+n) of a tiled bf16 matrix
+    // (r0, dr0, n multiples of 64; the produced block is contiguous in the tiled layout)
+    auto add_tiled = [&](const std::string& name, std::size_t r0, std::size_t n, int K,
+                         std::function<char*(GpuModel*)> dst) {
         Job j;
-        j.name = name; j.row0 = row0; j.rows = rows; j.K = K; j.transpose = true;
-        j.dst = std::move(dst); j.ldd = ldd; j.col_off = col_off; j.col_stride = col_stride;
+        j.produce = [name, r0, n, K](const ModelLoader& ld, float* scratch, void* out) {
+            ld.read_range(name, r0 * K, n * K, scratch);
+            std::uint16_t* o = static_cast<std::uint16_t*>(out);
+            for (std::size_t r = 0; r < n; ++r) put_row_tiled(o, static_cast<int>(r), scratch + r * K, K);
+            return n * K * 2;
+        };
+        j.dst = std::move(dst);
         jobs.push_back(std::move(j));
     };
-    // Embedding (raw, chunked by rows)
-    for (std::size_t r = 0; r < static_cast<std::size_t>(VOCAB); r += CH_ROWS_BIG) {
-        const std::size_t n = std::min<std::size_t>(CH_ROWS_BIG, VOCAB - r);
-        Job j;
-        j.name = "model.embed_tokens.weight"; j.row0 = r; j.rows = n; j.K = HID; j.transpose = false;
-        j.dst = [r](GpuModel* m) { return reinterpret_cast<char*>(m->embed_ + r * HID); };
-        j.ldd = 0; j.col_off = 0; j.col_stride = 1;
-        jobs.push_back(std::move(j));
+
+    for (std::size_t r = 0; r < static_cast<std::size_t>(VOCAB); r += 2048) {
+        const std::size_t n = std::min<std::size_t>(2048, VOCAB - r);
+        add_f32("model.embed_tokens.weight", r * HID, n * HID,
+                [r](GpuModel* m) { return reinterpret_cast<char*>(m->embed_ + r * HID); });
+        add_tiled("lm_head.weight", r, n, HID, [r](GpuModel* m) { return reinterpret_cast<char*>(m->lm_w_ + r * HID); });
     }
-    for (std::size_t r = 0; r < static_cast<std::size_t>(VOCAB); r += CH_ROWS_BIG) {
-        const std::size_t n = std::min<std::size_t>(CH_ROWS_BIG, VOCAB - r);
-        tr("lm_head.weight", n, HID, [](GpuModel* m) { return static_cast<char*>(m->lm_w_); }, VOCAB,
-           static_cast<int>(r), 1, r);
-    }
-    raw("lm_head.bias", [](GpuModel* m) { return reinterpret_cast<char*>(m->lm_b_); });
-    raw("model.norm.weight", [](GpuModel* m) { return reinterpret_cast<char*>(m->norm_w_); });
-    raw("model.norm.bias", [](GpuModel* m) { return reinterpret_cast<char*>(m->norm_b_); });
+    add_f32("lm_head.bias", 0, VOCAB, [](GpuModel* m) { return reinterpret_cast<char*>(m->lm_b_); });
+    add_f32("model.norm.weight", 0, HID, [](GpuModel* m) { return reinterpret_cast<char*>(m->norm_w_); });
+    add_f32("model.norm.bias", 0, HID, [](GpuModel* m) { return reinterpret_cast<char*>(m->norm_b_); });
     for (int l = 0; l < NLAYER; ++l) {
         const std::string p = "model.layers." + std::to_string(l) + ".";
-        raw(p + "input_layernorm.weight", [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].ln1_w); });
-        raw(p + "input_layernorm.bias", [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].ln1_b); });
-        raw(p + "post_attention_layernorm.weight", [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].ln2_w); });
-        raw(p + "post_attention_layernorm.bias", [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].ln2_b); });
-        raw(p + "self_attn.q_proj.bias", [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].bqkv); });
-        raw(p + "self_attn.k_proj.bias", [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].bqkv + QDIM); });
-        raw(p + "self_attn.v_proj.bias", [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].bqkv + QDIM + KVDIM); });
-        raw(p + "self_attn.o_proj.bias", [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].bo); });
-        raw(p + "block_sparse_moe.gate.weight", [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].gate); });
-        auto wqkv = [l](GpuModel* m) { return static_cast<char*>(m->layers_[l].wqkv); };
-        tr(p + "self_attn.q_proj.weight", QDIM, HID, wqkv, QKVDIM, 0, 1);
-        tr(p + "self_attn.k_proj.weight", KVDIM, HID, wqkv, QKVDIM, QDIM, 1);
-        tr(p + "self_attn.v_proj.weight", KVDIM, HID, wqkv, QKVDIM, QDIM + KVDIM, 1);
-        tr(p + "self_attn.o_proj.weight", HID, QDIM, [l](GpuModel* m) { return static_cast<char*>(m->layers_[l].wo); },
-           HID, 0, 1);
+        add_f32(p + "input_layernorm.weight", 0, HID, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].ln1_w); });
+        add_f32(p + "input_layernorm.bias", 0, HID, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].ln1_b); });
+        add_f32(p + "post_attention_layernorm.weight", 0, HID, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].ln2_w); });
+        add_f32(p + "post_attention_layernorm.bias", 0, HID, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].ln2_b); });
+        add_f32(p + "self_attn.q_proj.bias", 0, QDIM, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].bqkv); });
+        add_f32(p + "self_attn.k_proj.bias", 0, KVDIM, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].bqkv + QDIM); });
+        add_f32(p + "self_attn.v_proj.bias", 0, KVDIM, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].bqkv + QDIM + KVDIM); });
+        add_f32(p + "self_attn.o_proj.bias", 0, HID, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].bo); });
+        add_f32(p + "block_sparse_moe.gate.weight", 0, static_cast<std::size_t>(NEXP) * HID,
+                [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].gate); });
+        // q/k/v rows stacked into one [3072][4096] tiled matrix
+        add_tiled(p + "self_attn.q_proj.weight", 0, QDIM, HID, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].wqkv); });
+        add_tiled(p + "self_attn.k_proj.weight", 0, KVDIM, HID, [l](GpuModel* m) {
+            return reinterpret_cast<char*>(m->layers_[l].wqkv + static_cast<std::size_t>(QDIM) * HID);
+        });
+        add_tiled(p + "self_attn.v_proj.weight", 0, KVDIM, HID, [l](GpuModel* m) {
+            return reinterpret_cast<char*>(m->layers_[l].wqkv + static_cast<std::size_t>(QDIM + KVDIM) * HID);
+        });
+        add_tiled(p + "self_attn.o_proj.weight", 0, HID, QDIM, [l](GpuModel* m) { return reinterpret_cast<char*>(m->layers_[l].wo); });
         for (int e = 0; e < NEXP; ++e) {
             const std::string ep = p + "block_sparse_moe.experts." + std::to_string(e) + ".";
-            auto w13 = [l, e](GpuModel* m) {
-                const std::size_t es = m->fmt_ == WFmt::F32 ? 4 : 2;
-                return static_cast<char*>(m->layers_[l].w13) + static_cast<std::size_t>(e) * HID * 2 * INTER * es;
+            Job j;  // w1/w3 interleaved in row groups of 8 -> tiled [896][4096]
+            j.produce = [ep](const ModelLoader& ld, float* scratch, void* out) {
+                std::uint16_t* o = static_cast<std::uint16_t*>(out);
+                for (int which = 0; which < 2; ++which) {
+                    ld.read_into(ep + (which == 0 ? "w1.weight" : "w3.weight"), scratch);
+                    for (int r = 0; r < INTER; ++r) {
+                        const int dr = (r >> 3) * 16 + which * 8 + (r & 7);
+                        put_row_tiled(o, dr, scratch + static_cast<std::size_t>(r) * HID, HID);
+                    }
+                }
+                return static_cast<std::size_t>(2 * INTER) * HID * 2;
             };
-            auto w2 = [l, e](GpuModel* m) {
-                const std::size_t es = m->fmt_ == WFmt::F32 ? 4 : 2;
-                return static_cast<char*>(m->layers_[l].w2) + static_cast<std::size_t>(e) * INTER * HID * es;
+            j.dst = [l, e](GpuModel* m) {
+                return reinterpret_cast<char*>(m->layers_[l].w13 + static_cast<std::size_t>(e) * 2 * INTER * HID);
             };
-            tr(ep + "w1.weight", INTER, HID, w13, 2 * INTER, 0, 2);
-            tr(ep + "w3.weight", INTER, HID, w13, 2 * INTER, 1, 2);
-            tr(ep + "w2.weight", HID, INTER, w2, HID, 0, 1);
+            jobs.push_back(std::move(j));
+            add_tiled(ep + "w2.weight", 0, HID, INTER, [l, e](GpuModel* m) {
+                return reinterpret_cast<char*>(m->layers_[l].w2 + static_cast<std::size_t>(e) * HID * INTER);
+            });
         }
     }
 
-    const int nthreads = 12;
-    const std::size_t max_floats = CH_ROWS_BIG * HID;  // 8M floats = 32 MB
+    const int nthreads = 16;
     std::atomic<std::size_t> next{0};
     std::mutex err_mu;
     std::string err;
+    g_inexact = 0;
     auto worker = [&]() {
         try {
-            float* host = nullptr;
-            CK(cudaHostAlloc(reinterpret_cast<void**>(&host), max_floats * 4, cudaHostAllocPortable));
-            std::vector<float*> stage(models.size(), nullptr);
+            float* scratch = new float[MAX_FLOATS];
+            void* host = nullptr;
+            CK(cudaHostAlloc(&host, MAX_FLOATS * 4, cudaHostAllocPortable));
             std::vector<cudaStream_t> streams(models.size());
             for (std::size_t d = 0; d < models.size(); ++d) {
                 CK(cudaSetDevice(models[d]->device_));
-                CK(cudaMalloc(&stage[d], max_floats * 4));
                 CK(cudaStreamCreateWithFlags(&streams[d], cudaStreamNonBlocking));
             }
             for (;;) {
                 const std::size_t ji = next.fetch_add(1);
                 if (ji >= jobs.size()) break;
                 const Job& j = jobs[ji];
-                const std::size_t count = j.rows * j.K;
-                if (count > max_floats) throw std::runtime_error("load chunk too large: " + j.name);
-                loader.read_range(j.name, j.row0 * j.K, count, host);
+                const std::size_t bytes = j.produce(loader, scratch, host);
                 for (std::size_t d = 0; d < models.size(); ++d) {
-                    GpuModel* m = models[d];
-                    CK(cudaSetDevice(m->device_));
-                    if (!j.transpose) {
-                        CK(cudaMemcpyAsync(j.dst(m), host, count * 4, cudaMemcpyHostToDevice, streams[d]));
-                    } else {
-                        CK(cudaMemcpyAsync(stage[d], host, count * 4, cudaMemcpyHostToDevice, streams[d]));
-                        dim3 grid((static_cast<unsigned>(j.K) + 31) / 32, (static_cast<unsigned>(j.rows) + 31) / 32);
-                        dim3 block(32, 8);
-                        if (m->fmt_ == WFmt::F32)
-                            transpose_convert_kernel<float><<<grid, block, 0, streams[d]>>>(
-                                stage[d], static_cast<int>(j.rows), static_cast<int>(j.K),
-                                reinterpret_cast<float*>(j.dst(m)), j.ldd, j.col_off, j.col_stride);
-                        else if (m->fmt_ == WFmt::F16)
-                            transpose_convert_kernel<__half><<<grid, block, 0, streams[d]>>>(
-                                stage[d], static_cast<int>(j.rows), static_cast<int>(j.K),
-                                reinterpret_cast<__half*>(j.dst(m)), j.ldd, j.col_off, j.col_stride);
-                        else
-                            transpose_convert_kernel<__nv_bfloat16><<<grid, block, 0, streams[d]>>>(
-                                stage[d], static_cast<int>(j.rows), static_cast<int>(j.K),
-                                reinterpret_cast<__nv_bfloat16*>(j.dst(m)), j.ldd, j.col_off, j.col_stride);
-                        CK(cudaGetLastError());
-                    }
+                    CK(cudaSetDevice(models[d]->device_));
+                    CK(cudaMemcpyAsync(j.dst(models[d]), host, bytes, cudaMemcpyHostToDevice, streams[d]));
                 }
                 for (std::size_t d = 0; d < models.size(); ++d) CK(cudaStreamSynchronize(streams[d]));
             }
             for (std::size_t d = 0; d < models.size(); ++d) {
                 CK(cudaSetDevice(models[d]->device_));
-                CK(cudaFree(stage[d]));
                 CK(cudaStreamDestroy(streams[d]));
             }
             CK(cudaFreeHost(host));
+            delete[] scratch;
         } catch (const std::exception& ex) {
             std::lock_guard<std::mutex> lk(err_mu);
             if (err.empty()) err = ex.what();
@@ -1000,6 +1140,9 @@ void GpuModel::load_all(const ModelLoader& loader, const std::vector<GpuModel*>&
     for (int i = 0; i < nthreads; ++i) th.emplace_back(worker);
     for (auto& t : th) t.join();
     if (!err.empty()) throw std::runtime_error("model load failed: " + err);
+    if (g_inexact.load() != 0)
+        std::fprintf(stderr, "warning: %llu weights were not exactly representable in bf16\n",
+                     static_cast<unsigned long long>(g_inexact.load()));
     for (GpuModel* m : models) {
         CK(cudaSetDevice(m->device_));
         CK(cudaDeviceSynchronize());

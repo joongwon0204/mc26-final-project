@@ -13,16 +13,15 @@ set -e
 export UCX_TLS UCX_NET_DEVICES UCX_MEMTYPE_CACHE
 
 # Engine tuning knobs (forwarded to every rank).
-: "${MC_WFMT:=2}"
 : "${MC_STATS:=0}"
 : "${MC_SLOTS:=96}"
-export MC_WFMT MC_STATS MC_SLOTS
+export MC_STATS MC_SLOTS
 
 salloc --partition="$PARTITION" --nodes="$NODES" --ntasks-per-node="$RANKS_PER_NODE" \
   --exclusive --gres="gpu:$GPUS_PER_NODE" \
   mpirun --bind-to none --mca pml ucx --mca osc ucx --mca btl self \
     --mca oob_tcp_if_exclude lo,docker0 \
     -x UCX_TLS -x UCX_NET_DEVICES -x UCX_MEMTYPE_CACHE \
-    -x MC_WFMT -x MC_STATS -x MC_SLOTS \
+    -x MC_STATS -x MC_SLOTS \
     --np "$((NODES * RANKS_PER_NODE))" --map-by "ppr:${RANKS_PER_NODE}:node" \
     ./main "$@"

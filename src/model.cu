@@ -294,8 +294,6 @@ public:
         CKE(cudaGetDeviceCount(&ndev));
         ndev = std::min(ndev, env_int("MC_NGPU", ndev));
         if (ndev <= 0) throw std::runtime_error("no CUDA devices");
-        // MC_WFMT: 0 = fp32, 1 = fp16, 2 = bf16 (default; lossless for this checkpoint)
-        const gpu::WFmt fmt = static_cast<gpu::WFmt>(env_int("MC_WFMT", 2));
         const int slots = env_int("MC_SLOTS", 96);
         stats_ = env_int("MC_STATS", 0) != 0;
 
@@ -306,7 +304,7 @@ public:
 
         std::vector<gpu::GpuModel*> raw;
         for (int d = 0; d < ndev; ++d) {
-            models_.emplace_back(new gpu::GpuModel(d, fmt, slots));
+            models_.emplace_back(new gpu::GpuModel(d, slots));
             raw.push_back(models_.back().get());
         }
         {
