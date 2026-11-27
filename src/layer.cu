@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -22,7 +23,7 @@
 namespace gpu {
 namespace {
 
-constexpr int TERMS = 2;                                       // bf16 terms per activation
+constexpr int TERMS = 2;                                       // bf16 planes stored per activation
 constexpr std::size_t XN_PLANE = static_cast<std::size_t>(T_MAX) * HID;
 constexpr std::size_t AO_PLANE = static_cast<std::size_t>(T_MAX) * QDIM;
 constexpr std::size_t ACT_PLANE = static_cast<std::size_t>(2 * T_MAX) * INTER;
@@ -141,7 +142,7 @@ struct Tc {
     static constexpr int SMEM = PIPE_BYTES > EPI_BYTES ? PIPE_BYTES : EPI_BYTES;
 };
 
-template <class C, int MODE>
+template <class C, int MODE, int NTERMS>
 __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     bf16* Ws = reinterpret_cast<bf16*>(smem_raw);
@@ -200,7 +201,7 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
 #pragma unroll
                 for (int s = 0; s < C::ST; ++s)
 #pragma unroll
-                    for (int p = 0; p < TERMS; ++p)
+                    for (int p = 0; p < NTERMS; ++p)
                         *reinterpret_cast<uint4*>(Xs + (s * TERMS + p) * C::X_STAGE + x_off[i]) = make_uint4(0, 0, 0, 0);
             }
         }
@@ -219,7 +220,7 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
         for (int i = 0; i < X_IT; ++i) {
             if (x_ok[i]) {
 #pragma unroll
-                for (int p = 0; p < TERMS; ++p)
+                for (int p = 0; p < NTERMS; ++p)
                     cp_async16(Xs + (stage * TERMS + p) * C::X_STAGE + x_off[i], x_src[i] + p * g.x_plane + koff);
             }
         }
@@ -275,7 +276,7 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
                     const int tok = wt * C::NT8 * 8 + (j + (lane >> 4)) * 8 + (lane & 7);
                     const int col = ks * 16 + ((lane >> 3) & 1) * 8;
 #pragma unroll
-                    for (int p = 0; p < TERMS; ++p) {
+                    for (int p = 0; p < NTERMS; ++p) {
                         unsigned b[4];
                         ldsm_x4(b, xs + p * C::X_STAGE + tok * C::LDS + col);
 #pragma unroll
@@ -289,7 +290,7 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
                 const int tok = wt * 8 + (lane & 7);
                 const int col = ks * 16 + ((lane >> 3) & 1) * 8;
 #pragma unroll
-                for (int p = 0; p < TERMS; ++p) {
+                for (int p = 0; p < NTERMS; ++p) {
                     unsigned b[2];
                     ldsm_x2(b, xs + p * C::X_STAGE + tok * C::LDS + col);
 #pragma unroll
@@ -462,33 +463,48 @@ __global__ void __launch_bounds__(RT) o_epilogue_route_kernel(
     }
     layer_norm_row(v, lw, lb, HN + o, red);
 
-    // router logits (fp32)
-    float lg[NEXP];
+    // router logits (fp32): per-thread partial dots, then a warp reduce-scatter
+    // (lane pair 2e/2e+1 ends up with expert e) and a cross-warp sum.
+    float a[NEXP];
 #pragma unroll
     for (int e = 0; e < NEXP; ++e) {
         float s = 0.f;
 #pragma unroll
         for (int i = 0; i < RV; ++i) {
             const int c = (threadIdx.x + i * RT) * 4;
-            const float4 gw = *reinterpret_cast<const float4*>(gate + static_cast<std::size_t>(e) * HID + c);
+            const float4 gw = __ldg(reinterpret_cast<const float4*>(gate + static_cast<std::size_t>(e) * HID + c));
             s += v[i].x * gw.x + v[i].y * gw.y + v[i].z * gw.z + v[i].w * gw.w;
         }
-        lg[e] = warp_sum(s);
+        a[e] = s;
     }
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (lane == 0) {
 #pragma unroll
-        for (int e = 0; e < NEXP; ++e) rl[w][e] = lg[e];
+    for (int half = 8, bit = 16; half >= 1; half >>= 1, bit >>= 1) {
+        const bool up = (lane & bit) != 0;
+#pragma unroll
+        for (int i = 0; i < half; ++i) {
+            const float send = up ? a[i] : a[i + half];
+            const float keep = up ? a[i + half] : a[i];
+            a[i] = keep + __shfl_xor_sync(0xffffffffu, send, bit);
+        }
+    }
+    a[0] += __shfl_xor_sync(0xffffffffu, a[0], 1);
+    if ((lane & 1) == 0) rl[w][lane >> 1] = a[0];
+    __syncthreads();
+    __shared__ float scs[NEXP];
+    if (threadIdx.x < NEXP) {
+        const int e = threadIdx.x;
+        float score = 0.f;
+#pragma unroll
+        for (int k = 0; k < RT / 32; ++k) score += rl[k][e];
+        const float rounded = floorf(fabsf(score) / mc26::ROUTER_SCORE_QUANTUM + 0.5f) * mc26::ROUTER_SCORE_QUANTUM;
+        scs[e] = score < 0.0f ? -rounded : rounded;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         float sc[NEXP];
-        for (int e = 0; e < NEXP; ++e) {
-            float score = 0.f;
-            for (int k = 0; k < RT / 32; ++k) score += rl[k][e];
-            const float rounded = floorf(fabsf(score) / mc26::ROUTER_SCORE_QUANTUM + 0.5f) * mc26::ROUTER_SCORE_QUANTUM;
-            sc[e] = score < 0.0f ? -rounded : rounded;
-        }
+#pragma unroll
+        for (int e = 0; e < NEXP; ++e) sc[e] = scs[e];
         int first = -1;
         float bv = -INFINITY;
         for (int e = 0; e < NEXP; ++e)
@@ -751,8 +767,10 @@ __global__ void __launch_bounds__(1024) argmax_kernel(const float* __restrict__ 
 // ---------------------------------------------------------------------------
 template <class C>
 void set_tc_attr() {
-    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
-    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 0, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
 }
 void set_all_tc_attrs() {
     set_tc_attr<TcT8>();
@@ -784,21 +802,28 @@ Cfg pick_cfg(int rows_per_group, int N) {
 }
 
 template <class C>
-void launch_tc(int mode, const TcArgs& a, int grid_y, int splits, cudaStream_t st) {
+void launch_tc(int mode, int terms, const TcArgs& a, int grid_y, int splits, cudaStream_t st) {
     dim3 grid(a.N / C::BN, grid_y, splits);
-    if (mode == 0) tc_gemm_kernel<C, 0><<<grid, C::NTH, C::SMEM, st>>>(a);
-    else tc_gemm_kernel<C, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
-}
-
-void dispatch_tc(Cfg c, int mode, const TcArgs& a, int grid_y, int splits, cudaStream_t st) {
-    switch (c) {
-    case Cfg::T8: launch_tc<TcT8>(mode, a, grid_y, splits, st); break;
-    case Cfg::T16: launch_tc<TcT16>(mode, a, grid_y, splits, st); break;
-    case Cfg::T32: launch_tc<TcT32>(mode, a, grid_y, splits, st); break;
-    case Cfg::T64: launch_tc<TcT64>(mode, a, grid_y, splits, st); break;
-    default: launch_tc<TcW64>(mode, a, grid_y, splits, st); break;
+    if (terms == 1) {
+        if (mode == 0) tc_gemm_kernel<C, 0, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
+        else tc_gemm_kernel<C, 1, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
+    } else {
+        if (mode == 0) tc_gemm_kernel<C, 0, 2><<<grid, C::NTH, C::SMEM, st>>>(a);
+        else tc_gemm_kernel<C, 1, 2><<<grid, C::NTH, C::SMEM, st>>>(a);
     }
 }
+
+void dispatch_tc(Cfg c, int mode, int terms, const TcArgs& a, int grid_y, int splits, cudaStream_t st) {
+    switch (c) {
+    case Cfg::T8: launch_tc<TcT8>(mode, terms, a, grid_y, splits, st); break;
+    case Cfg::T16: launch_tc<TcT16>(mode, terms, a, grid_y, splits, st); break;
+    case Cfg::T32: launch_tc<TcT32>(mode, terms, a, grid_y, splits, st); break;
+    case Cfg::T64: launch_tc<TcT64>(mode, terms, a, grid_y, splits, st); break;
+    default: launch_tc<TcW64>(mode, terms, a, grid_y, splits, st); break;
+    }
+}
+
+int g_one_term_mask = 0;  // bit i: GEMM i uses only the high BF16 term (0 QKV, 1 O, 2 W13, 3 W2, 4 LM)
 
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
 
@@ -808,6 +833,7 @@ std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a;
 // GpuModel
 // ---------------------------------------------------------------------------
 GpuModel::GpuModel(int device, int kv_slots) : device_(device), kv_slots_(kv_slots) {
+    if (const char* v = std::getenv("MC_T1")) g_one_term_mask = std::atoi(v);
     CK(cudaSetDevice(device_));
     CK(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
     CK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
@@ -916,7 +942,7 @@ void GpuModel::allocate() {
     CK(cudaMalloc(&num_tiles_, sizeof(int)));
 }
 
-void GpuModel::gemm(int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W,
+void GpuModel::gemm(int which, int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W,
                     long long w_stride_e, int N, int K, const int4* tiles, const int* num_tiles, int rows_per_group,
                     int rows_total, int& splits) {
     const Cfg cfg = pick_cfg(rows_per_group, N);
@@ -938,7 +964,7 @@ void GpuModel::gemm(int mode, const bf16* X, int lda, const int* a_rows, int M, 
     a.P = part_; a.p_stride = static_cast<long long>(rows_total) * N;
     a.tiles = tiles; a.num_tiles = num_tiles;
     a.act = act_; a.tickets = tickets_;
-    dispatch_tc(cfg, mode, a, grid_y, s, stream_);
+    dispatch_tc(cfg, mode, ((g_one_term_mask >> which) & 1) ? 1 : 2, a, grid_y, s, stream_);
 }
 
 void GpuModel::launch() {
@@ -951,17 +977,17 @@ void GpuModel::launch() {
     for (int l = 0; l < NLAYER; ++l) {
         const LayerPtrs& L = layers_[l];
         int s = 1;
-        gemm(0, xn_, HID, nullptr, T, L.wqkv, 0, QKVDIM, HID, nullptr, nullptr, T, T, s);
+        gemm(0, 0, xn_, HID, nullptr, T, L.wqkv, 0, QKVDIM, HID, nullptr, nullptr, T, T, s);
         attention_kernel<<<dim3(R, NKV), AT, 0, stream_>>>(part_, s, static_cast<long long>(T) * QKVDIM, L.bqkv,
                                                           d_plan_, rope_, kcache_, vcache_, l, ao_);
-        gemm(0, ao_, QDIM, nullptr, T, L.wo, 0, HID, QDIM, nullptr, nullptr, T, T, s);
+        gemm(1, 0, ao_, QDIM, nullptr, T, L.wo, 0, HID, QDIM, nullptr, nullptr, T, T, s);
         o_epilogue_route_kernel<<<T, RT, 0, stream_>>>(part_, s, static_cast<long long>(T) * HID, L.bo, x_, L.ln2_w,
                                                         L.ln2_b, L.gate, h_, hn_, exp_ids_, group_ctr_, moe_ci.bt,
                                                         assign_tok_, reinterpret_cast<int*>(tok_rows_), tiles_,
                                                         num_tiles_);
-        gemm(1, hn_, HID, assign_tok_, 2 * T, L.w13, static_cast<long long>(HID) * 2 * INTER, 2 * INTER, HID,
+        gemm(2, 1, hn_, HID, assign_tok_, 2 * T, L.w13, static_cast<long long>(HID) * 2 * INTER, 2 * INTER, HID,
              tiles_, num_tiles_, moe_rows, 2 * T, s);
-        gemm(0, act_, INTER, nullptr, 2 * T, L.w2, static_cast<long long>(INTER) * HID, HID, INTER, tiles_,
+        gemm(3, 0, act_, INTER, nullptr, 2 * T, L.w2, static_cast<long long>(INTER) * HID, HID, INTER, tiles_,
              num_tiles_, moe_rows, 2 * T, s);
         const float* nw = l + 1 < NLAYER ? layers_[l + 1].ln1_w : norm_w_;
         const float* nb = l + 1 < NLAYER ? layers_[l + 1].ln1_b : norm_b_;
@@ -970,12 +996,21 @@ void GpuModel::launch() {
     }
     int s = 1;
     const int* last_tok = reinterpret_cast<const int*>(reinterpret_cast<const char*>(d_plan_) + offsetof(Plan, last_tok));
-    gemm(0, xn_, HID, last_tok, R, lm_w_, 0, VOCAB, HID, nullptr, nullptr, R, R, s);
+    gemm(4, 0, xn_, HID, last_tok, R, lm_w_, 0, VOCAB, HID, nullptr, nullptr, R, R, s);
     lm_epilogue_kernel<<<dim3((VOCAB + 255) / 256, R), 256, 0, stream_>>>(part_, s, static_cast<long long>(R) * VOCAB,
                                                                           lm_b_, d_plan_, logits_);
     argmax_kernel<<<R, 1024, 0, stream_>>>(logits_, h_next_);
     CK(cudaGetLastError());
     CK(cudaEventRecord(done_, stream_));
+}
+
+void GpuModel::copy_kv(int src, int dst, int npos) {
+    const std::size_t slot_elems = static_cast<std::size_t>(NLAYER) * MAX_POS * KVDIM;
+    const std::size_t pitch = static_cast<std::size_t>(MAX_POS) * KVDIM * sizeof(float);
+    const std::size_t width = static_cast<std::size_t>(npos) * KVDIM * sizeof(float);
+    for (float* cache : {kcache_, vcache_})
+        CK(cudaMemcpy2DAsync(cache + dst * slot_elems, pitch, cache + src * slot_elems, pitch, width, NLAYER,
+                             cudaMemcpyDeviceToDevice, stream_));
 }
 
 const int* GpuModel::wait() {

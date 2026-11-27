@@ -81,6 +81,8 @@ public:
     int device() const { return device_; }
     int kv_slots() const { return kv_slots_; }
     Plan* plan() { return h_plan_; }
+    // Enqueues a copy of KV positions [0, npos) of every layer from slot src to slot dst.
+    void copy_kv(int src, int dst, int npos);
     // Launches one forward iteration described by plan() (asynchronous).
     void launch();
     // Waits for the last launched iteration; returns next token per sequence.
@@ -89,7 +91,7 @@ public:
 private:
     void allocate();
     // mode 0: write split-K partials to part_; mode 1: W13 -> silu(gate)*up into act planes
-    void gemm(int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W, long long w_stride_e,
+    void gemm(int which, int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W, long long w_stride_e,
               int N, int K, const int4* tiles, const int* num_tiles, int rows_per_group, int rows_total,
               int& splits);
 

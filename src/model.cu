@@ -95,17 +95,26 @@ public:
     virtual void complete(std::size_t id, int prio, std::vector<int>&& gen, float* out, int gpu) = 0;
 };
 
+struct IterRec {
+    double t0, t1;
+    int T, R, fresh;
+};
+
 struct WorkerStats {
     long iters = 0;
     long tokens = 0;
     long seqs = 0;
     double busy = 0;
     int max_T = 0;
+    long reused = 0;
+    std::vector<IterRec> timeline;
 };
 
 class Worker {
 public:
-    Worker(gpu::GpuModel* m, int global_index) : m_(m), global_(global_index) {}
+    Worker(gpu::GpuModel* m, int global_index) : m_(m), global_(global_index) {
+        prefix_reuse_ = env_int("MC_PREFIX", 1) != 0;
+    }
 
     void start(Sink* sink, OutputPool* pool) {
         closed_ = false;
@@ -143,11 +152,60 @@ private:
         float* out = nullptr;
     };
 
+    // KV slot bookkeeping for prefix reuse. A slot keeps the prompt whose KV it
+    // holds; its first `stable` positions are valid and will not be rewritten
+    // by the iteration being planned.
+    struct SlotInfo {
+        std::vector<int> toks;
+        int stable = 0;
+        bool busy = false;
+    };
+
+    static int lcp(const std::vector<int>& a, const std::vector<int>& b) {
+        const int n = static_cast<int>(std::min(a.size(), b.size()));
+        int i = 0;
+        while (i < n && a[i] == b[i]) ++i;
+        return i;
+    }
+
+    // Picks a slot for prompt P and returns the number of leading positions
+    // whose KV is already present (or copied) in that slot.
+    int take_slot(const std::vector<int>& P, std::vector<SlotInfo>& slots, std::deque<int>& free_q, int& slot) {
+        const int L = static_cast<int>(P.size());
+        int best = -1, best_m = 0;
+        bool best_free = false;
+        if (prefix_reuse_) {
+            for (int s = 0; s < static_cast<int>(slots.size()); ++s) {
+                const SlotInfo& si = slots[s];
+                if (si.stable <= 0) continue;
+                const int m = std::min({lcp(P, si.toks), si.stable, L - 1});
+                if (m <= 0) continue;
+                if (m > best_m || (m == best_m && !si.busy && !best_free)) {
+                    best = s; best_m = m; best_free = !si.busy;
+                }
+            }
+        }
+        if (best >= 0 && best_free) {
+            slot = best;
+            free_q.erase(std::find(free_q.begin(), free_q.end(), best));
+        } else {
+            slot = free_q.front();
+            free_q.pop_front();
+            if (best >= 0) m_->copy_kv(best, slot, best_m);
+        }
+        SlotInfo& si = slots[slot];
+        si.toks = P;
+        si.stable = best_m;
+        si.busy = true;
+        return best_m;
+    }
+
     void loop(Sink* sink, OutputPool* pool) {
         try {
             CKE(cudaSetDevice(m_->device()));
-            std::vector<int> free_slots(m_->kv_slots());
-            std::iota(free_slots.rbegin(), free_slots.rend(), 0);
+            std::vector<SlotInfo> slots(m_->kv_slots());
+            std::deque<int> free_q;
+            for (int i = 0; i < m_->kv_slots(); ++i) free_q.push_back(i);
             std::vector<Act> act, fresh;
             for (;;) {
                 {
@@ -155,21 +213,23 @@ private:
                     if (act.empty()) cv_.wait(lk, [&] { return closed_ || !inbox_.empty(); });
                     if (act.empty() && inbox_.empty() && closed_) break;
                     int T = static_cast<int>(act.size());
-                    while (!inbox_.empty() && !free_slots.empty() &&
+                    while (!inbox_.empty() && !free_q.empty() &&
                            static_cast<int>(act.size() + fresh.size()) < gpu::R_MAX) {
                         const int L = static_cast<int>(inbox_.front().tokens.size());
                         if (T + L > gpu::T_MAX) break;
                         Act a;
                         a.req = std::move(inbox_.front());
                         inbox_.pop_front();
-                        a.slot = free_slots.back();
-                        free_slots.pop_back();
                         fresh.push_back(std::move(a));
                         T += L;
                     }
                 }
                 if (act.empty() && fresh.empty()) continue;
-                for (auto& a : fresh) a.out = pool->acquire();
+                for (auto& a : fresh) {
+                    a.ctx = take_slot(a.req.tokens, slots, free_q, a.slot);
+                    stats_.reused += a.ctx;
+                    a.out = pool->acquire();
+                }
 
                 gpu::Plan* p = m_->plan();
                 int t = 0, r = 0;
@@ -185,15 +245,16 @@ private:
                 }
                 for (auto& a : fresh) {
                     const int L = static_cast<int>(a.req.tokens.size());
-                    p->seq[r] = gpu::SeqDesc{a.slot, t, L, 0};
-                    for (int i = 0; i < L; ++i) {
-                        p->tok_id[t + i] = a.req.tokens[i];
-                        p->tok_pos[t + i] = i;
-                        p->tok_slot[t + i] = a.slot;
+                    const int m = a.ctx;  // reused prefix positions
+                    p->seq[r] = gpu::SeqDesc{a.slot, t, L - m, m};
+                    for (int i = m; i < L; ++i) {
+                        p->tok_id[t + i - m] = a.req.tokens[i];
+                        p->tok_pos[t + i - m] = i;
+                        p->tok_slot[t + i - m] = a.slot;
                     }
-                    p->last_tok[r] = t + L - 1;
+                    p->last_tok[r] = t + L - m - 1;
                     p->out_ptr[r] = a.out;
-                    t += L;
+                    t += L - m;
                     ++r;
                 }
                 p->T = t;
@@ -201,7 +262,9 @@ private:
                 const double t0 = now_s();
                 m_->launch();
                 const int* next = m_->wait();
-                stats_.busy += now_s() - t0;
+                const double t1 = now_s();
+                stats_.busy += t1 - t0;
+                stats_.timeline.push_back(IterRec{t0, t1, t, r, static_cast<int>(fresh.size())});
                 stats_.iters++;
                 stats_.tokens += t;
                 stats_.max_T = std::max(stats_.max_T, t);
@@ -213,6 +276,7 @@ private:
                 for (auto& a : fresh) {
                     a.gen.push_back(next[r++]);
                     a.ctx = static_cast<int>(a.req.tokens.size());
+                    slots[a.slot].stable = a.ctx;
                     act.push_back(std::move(a));
                 }
                 fresh.clear();
@@ -221,7 +285,8 @@ private:
                     const int n = static_cast<int>(a.gen.size());
                     if (n >= STEPS || a.gen.back() == mc26::EOS_TOKEN_ID) {
                         if (n < STEPS) std::memset(a.out + n * ROW, 0, (STEPS - n) * ROW * sizeof(float));
-                        free_slots.push_back(a.slot);
+                        slots[a.slot].busy = false;
+                        free_q.push_back(a.slot);
                         stats_.seqs++;
                         sink->complete(a.req.id, a.req.prio, std::move(a.gen), a.out, global_);
                         load.fetch_sub(1);
@@ -242,6 +307,7 @@ private:
 
     gpu::GpuModel* m_;
     int global_;
+    bool prefix_reuse_ = true;
     std::thread th_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -251,10 +317,17 @@ private:
     WorkerStats stats_;
 };
 
+struct ReqRec {
+    int prio = 0, gpu = -1;
+    double t_deq = 0, t_done = 0;
+};
+static std::vector<ReqRec>* g_req_recs = nullptr;  // rank 0 only, indexed by request id
+
 class LocalSink : public Sink {
 public:
     explicit LocalSink(OutputPool* pool) : pool_(pool) {}
     void complete(std::size_t id, int, std::vector<int>&& gen, float* out, int) override {
+        if (g_req_recs && id < g_req_recs->size()) (*g_req_recs)[id].t_done = now_s();
         Tensor logits = Tensor::adopt({1, static_cast<std::size_t>(STEPS), ROW}, out,
                                       TensorRelease{&OutputPool::release_cb, pool_});
         std::vector<std::vector<int>> g(1);
@@ -349,7 +422,11 @@ private:
         std::vector<int> msg;
         const int G = static_cast<int>(gpus_.size());
         int rr = 0;
+        std::vector<ReqRec> recs(stats_ ? 1 << 16 : 0);
+        g_req_recs = stats_ ? &recs : nullptr;
+        const double epoch = now_s();
         while (online_dequeue_requests(inputs, ids, prios, 1u << 20) > 0) {
+            const double tdq = now_s();
             order.resize(ids.size());
             std::iota(order.begin(), order.end(), 0);
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prios[a] > prios[b]; });
@@ -366,6 +443,7 @@ private:
                 req.prio = prios[k];
                 req.tokens = std::move(inputs[k]);
                 const GpuRef ref = gpus_[best];
+                if (g_req_recs && req.id < recs.size()) recs[req.id] = ReqRec{req.prio, best, tdq, 0};
                 if (ref.rank == 0) {
                     workers_[ref.local]->load.fetch_add(1);
                     workers_[ref.local]->push(std::move(req));
@@ -384,6 +462,29 @@ private:
         if (receiver.joinable()) receiver.join();
         if (!recv_error.empty()) throw std::runtime_error(recv_error);
         print_stats();
+        if (stats_ && env_int("MC_STATS", 0) >= 2) dump_timeline(recs, epoch);
+        g_req_recs = nullptr;
+    }
+
+    void dump_timeline(const std::vector<ReqRec>& recs, double epoch) {
+        FILE* f = std::fopen("prof/req.csv", "w");
+        if (f) {
+            std::fprintf(f, "id,prio,gpu,t_deq,t_done\n");
+            for (std::size_t i = 0; i < recs.size(); ++i)
+                if (recs[i].gpu >= 0)
+                    std::fprintf(f, "%zu,%d,%d,%.6f,%.6f\n", i, recs[i].prio, recs[i].gpu,
+                                 (recs[i].t_deq - epoch) * 1e3, (recs[i].t_done - epoch) * 1e3);
+            std::fclose(f);
+        }
+        f = std::fopen("prof/iter.csv", "w");
+        if (f) {
+            std::fprintf(f, "gpu,t0,t1,T,R,fresh\n");
+            for (std::size_t g = 0; g < workers_.size(); ++g)
+                for (const IterRec& r : workers_[g]->stats().timeline)
+                    std::fprintf(f, "%zu,%.6f,%.6f,%d,%d,%d\n", g, (r.t0 - epoch) * 1e3, (r.t1 - epoch) * 1e3, r.T,
+                                 r.R, r.fresh);
+            std::fclose(f);
+        }
     }
 
     void receive_loop() {
@@ -408,6 +509,7 @@ private:
             std::vector<std::vector<int>> gen(1);
             gen[0].assign(h + 5, h + 5 + n);
             remote_load_[g].fetch_sub(1);
+            if (g_req_recs && id < g_req_recs->size()) (*g_req_recs)[id].t_done = now_s();
             Tensor logits = Tensor::adopt({1, static_cast<std::size_t>(STEPS), ROW}, buf,
                                           TensorRelease{&OutputPool::release_cb, pool_.get()});
             online_submit_output({id}, std::move(logits), std::move(gen));
@@ -445,8 +547,8 @@ private:
         if (!stats_) return;
         for (std::size_t i = 0; i < workers_.size(); ++i) {
             const WorkerStats& s = workers_[i]->stats();
-            std::fprintf(stderr, "[rank %d gpu %zu] iters=%ld seqs=%ld tokens=%ld maxT=%d busy=%.1fms avg_iter=%.2fms\n",
-                         rank_, i, s.iters, s.seqs, s.tokens, s.max_T, s.busy * 1e3,
+            std::fprintf(stderr, "[rank %d gpu %zu] iters=%ld seqs=%ld tokens=%ld reused=%ld maxT=%d busy=%.1fms avg_iter=%.2fms\n",
+                         rank_, i, s.iters, s.seqs, s.tokens, s.reused, s.max_T, s.busy * 1e3,
                          s.iters ? s.busy * 1e3 / s.iters : 0.0);
         }
         std::fflush(stderr);
