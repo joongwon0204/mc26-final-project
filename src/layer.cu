@@ -125,7 +125,7 @@ struct TcArgs {
     float* P; long long p_stride;
     const int4* tiles; const int* num_tiles;
     bf16* act; int* tickets;
-    const float* bias; const float* resid; float* out;  // mode 2: out = (C + bias) + resid
+    const float* bias; const float* resid; float* out;  // mode 2: out = (C + bias) [+ resid]
 };
 
 template <int WN_, int WT_, int MT_, int NT8_, int BK_, int ST_>
@@ -377,9 +377,12 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
                 const std::size_t o = static_cast<std::size_t>(row0 + tk) * g.N + n0 + c4;
                 const float4 a = *reinterpret_cast<const float4*>(Cs + tk * C::EPI_LD + c4);
                 const float4 b = *reinterpret_cast<const float4*>(g.bias + n0 + c4);
-                const float4 r = *reinterpret_cast<const float4*>(g.resid + o);
                 float4 h;
-                h.x = (a.x + b.x) + r.x; h.y = (a.y + b.y) + r.y; h.z = (a.z + b.z) + r.z; h.w = (a.w + b.w) + r.w;
+                h.x = a.x + b.x; h.y = a.y + b.y; h.z = a.z + b.z; h.w = a.w + b.w;
+                if (g.resid) {
+                    const float4 r = *reinterpret_cast<const float4*>(g.resid + o);
+                    h.x += r.x; h.y += r.y; h.z += r.z; h.w += r.w;
+                }
                 *reinterpret_cast<float4*>(g.out + o) = h;
             }
         }
@@ -653,104 +656,97 @@ __global__ void __launch_bounds__(RT) moe_epilogue_ln_kernel(const float* __rest
 }
 
 // ---------------------------------------------------------------------------
-// Attention with the QKV epilogue fused in. Block = (sequence, kv head).
-// 1) reduce the QKV split-K partials of the new tokens for this kv head, add
-//    bias, apply RoPE to K and append K/V to the cache;
-// 2) every warp takes (query token, q head) pairs: builds q from the partials
-//    (bias + RoPE) and attends causally over the cached keys.
+// Causal attention. One block per (work item, kv head); a work item is a chunk
+// of up to QC new tokens of one sequence (see Plan::item). The block gathers
+// K/V for positions [0, last query]: cached ones from the KV cache, new ones
+// from the QKV projection (bias already added) with RoPE applied to K, and
+// appends the K/V of its own chunk to the cache. Warp h handles q head
+// 4*g + h for every query of the chunk.
 // ---------------------------------------------------------------------------
-constexpr int AT = 256;
+constexpr int AT = 128;
 constexpr int KPAD = HDIM + 1;  // padded K rows: lane-per-key reads are conflict free
-__global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__ P, int S, long long ps,
-                                                       const float* __restrict__ bias,
-                                                       const Plan* __restrict__ plan,
+__global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__ QKV, const Plan* __restrict__ plan,
                                                        const float2* __restrict__ rope, float* __restrict__ kc,
                                                        float* __restrict__ vc, int layer, bf16* __restrict__ AO) {
     __shared__ float Ks[MAX_POS][KPAD];
     __shared__ __align__(16) float Vs[MAX_POS][HDIM];
     __shared__ __align__(16) float qs[AT / 32][HDIM];
-    const SeqDesc sd = plan->seq[blockIdx.x];
+    const int4 item = plan->item[blockIdx.x];  // (seq, q_begin, q_count, 0)
+    const SeqDesc sd = plan->seq[item.x];
     const int g = blockIdx.y;
+    const int q0 = item.y, qn = item.z;
+    const int npos = sd.pos_begin + q0 + qn;  // keys needed: [0, npos)
     const std::size_t base = (static_cast<std::size_t>(sd.slot) * NLAYER + layer) * MAX_POS * KVDIM + g * HDIM;
-    // cached positions
-    for (int idx = threadIdx.x; idx < sd.pos_begin * 32; idx += AT) {
+    for (int idx = threadIdx.x; idx < npos * 32; idx += AT) {
         const int pp = idx >> 5, c = (idx & 31) * 4;
-        const float4 k4 = *reinterpret_cast<const float4*>(kc + base + pp * KVDIM + c);
-        Ks[pp][c] = k4.x; Ks[pp][c + 1] = k4.y; Ks[pp][c + 2] = k4.z; Ks[pp][c + 3] = k4.w;
-        *reinterpret_cast<float4*>(&Vs[pp][c]) = *reinterpret_cast<const float4*>(vc + base + pp * KVDIM + c);
-    }
-    // new positions: K pairs (j, j+64) with RoPE, and V
-    auto colsum = [&](int t, int col) {
-        const float* p = P + static_cast<std::size_t>(t) * QKVDIM + col;
-        float v = p[0];
-        for (int s = 1; s < S; ++s) v += p[s * ps];
-        return v + bias[col];
-    };
-    for (int idx = threadIdx.x; idx < sd.n_tok * 192; idx += AT) {
-        const int i = idx / 192, r = idx % 192;
-        const int t = sd.tok_begin + i, pos = sd.pos_begin + i;
-        if (r < 64) {
-            const int col = QDIM + g * HDIM + r;
-            const float x0 = colsum(t, col), x1 = colsum(t, col + 64);
-            const float2 cs = rope[pos * 64 + r];
-            const float y0 = x0 * cs.x - x1 * cs.y;
-            const float y1 = x1 * cs.x + x0 * cs.y;
-            Ks[pos][r] = y0;
-            Ks[pos][r + 64] = y1;
-            kc[base + pos * KVDIM + r] = y0;
-            kc[base + pos * KVDIM + r + 64] = y1;
+        float4 k4, v4;
+        if (pp < sd.pos_begin) {
+            k4 = *reinterpret_cast<const float4*>(kc + base + pp * KVDIM + c);
+            v4 = *reinterpret_cast<const float4*>(vc + base + pp * KVDIM + c);
         } else {
-            const int d = r - 64;
-            const float v = colsum(t, QDIM + KVDIM + g * HDIM + d);
-            Vs[pos][d] = v;
-            vc[base + pos * KVDIM + d] = v;
+            const int t = sd.tok_begin + pp - sd.pos_begin;
+            const float* row = QKV + static_cast<std::size_t>(t) * QKVDIM;
+            const float4 x = *reinterpret_cast<const float4*>(row + QDIM + g * HDIM + c);
+            const float4 xp = *reinterpret_cast<const float4*>(row + QDIM + g * HDIM + (c ^ 64));
+            const int j = c & 63;
+            const float2 c0 = rope[pp * 64 + j], c1 = rope[pp * 64 + j + 1];
+            const float2 c2 = rope[pp * 64 + j + 2], c3 = rope[pp * 64 + j + 3];
+            if (c < 64) {
+                k4.x = x.x * c0.x - xp.x * c0.y; k4.y = x.y * c1.x - xp.y * c1.y;
+                k4.z = x.z * c2.x - xp.z * c2.y; k4.w = x.w * c3.x - xp.w * c3.y;
+            } else {
+                k4.x = x.x * c0.x + xp.x * c0.y; k4.y = x.y * c1.x + xp.y * c1.y;
+                k4.z = x.z * c2.x + xp.z * c2.y; k4.w = x.w * c3.x + xp.w * c3.y;
+            }
+            v4 = *reinterpret_cast<const float4*>(row + QDIM + KVDIM + g * HDIM + c);
+            if (pp >= sd.pos_begin + q0) {  // this chunk owns the cache write
+                *reinterpret_cast<float4*>(kc + base + pp * KVDIM + c) = k4;
+                *reinterpret_cast<float4*>(vc + base + pp * KVDIM + c) = v4;
+            }
         }
+        Ks[pp][c] = k4.x; Ks[pp][c + 1] = k4.y; Ks[pp][c + 2] = k4.z; Ks[pp][c + 3] = k4.w;
+        *reinterpret_cast<float4*>(&Vs[pp][c]) = v4;
     }
     __syncthreads();
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = g * 4 + w;
     const float scale = sqrtf(static_cast<float>(HDIM));
-    for (int pair = w; pair < sd.n_tok * 4; pair += AT / 32) {
-        const int qi = pair >> 2, h = g * 4 + (pair & 3);
+    for (int qi = q0; qi < q0 + qn; ++qi) {
         const int t = sd.tok_begin + qi;
         const int pos = sd.pos_begin + qi;
         const int nk = pos + 1;
-        // q for dims lane*4 .. lane*4+3 (bias + RoPE; partner dims live in lane ^ 16)
         {
-            const float* p = P + static_cast<std::size_t>(t) * QKVDIM + h * HDIM + lane * 4;
-            float4 a = *reinterpret_cast<const float4*>(p);
-            for (int s = 1; s < S; ++s) {
-                const float4 b = *reinterpret_cast<const float4*>(p + s * ps);
-                a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+            const float* row = QKV + static_cast<std::size_t>(t) * QKVDIM + h * HDIM;
+            const float4 x = *reinterpret_cast<const float4*>(row + lane * 4);
+            const float4 xp = *reinterpret_cast<const float4*>(row + ((lane * 4) ^ 64));
+            const int j = (lane * 4) & 63;
+            const float2 c0 = rope[pos * 64 + j], c1 = rope[pos * 64 + j + 1];
+            const float2 c2 = rope[pos * 64 + j + 2], c3 = rope[pos * 64 + j + 3];
+            float4 qv;
+            if (lane < 16) {
+                qv.x = x.x * c0.x - xp.x * c0.y; qv.y = x.y * c1.x - xp.y * c1.y;
+                qv.z = x.z * c2.x - xp.z * c2.y; qv.w = x.w * c3.x - xp.w * c3.y;
+            } else {
+                qv.x = x.x * c0.x + xp.x * c0.y; qv.y = x.y * c1.x + xp.y * c1.y;
+                qv.z = x.z * c2.x + xp.z * c2.y; qv.w = x.w * c3.x + xp.w * c3.y;
             }
-            const float4 bb = *reinterpret_cast<const float4*>(bias + h * HDIM + lane * 4);
-            const float x[4] = {a.x + bb.x, a.y + bb.y, a.z + bb.z, a.w + bb.w};
-            float qv[4];
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float partner = __shfl_xor_sync(0xffffffffu, x[k], 16);
-                const int j = (lane & 15) * 4 + k;
-                const float2 cs = rope[pos * 64 + j];
-                qv[k] = lane < 16 ? x[k] * cs.x - partner * cs.y : x[k] * cs.x + partner * cs.y;
-            }
-            *reinterpret_cast<float4*>(&qs[w][lane * 4]) = make_float4(qv[0], qv[1], qv[2], qv[3]);
+            *reinterpret_cast<float4*>(&qs[w][lane * 4]) = qv;
         }
         __syncwarp();
-        // scores: lane j handles keys j and j + 32
         float sc0 = -INFINITY, sc1 = -INFINITY;
         {
-            const int j0 = lane, j1 = lane + 32;
-            const int r0 = min(j0, nk - 1), r1 = min(j1, nk - 1);
+            const int r0 = min(lane, nk - 1), r1 = min(lane + 32, nk - 1);
             float a0 = 0.f, a1 = 0.f, b0 = 0.f, b1 = 0.f;
 #pragma unroll 8
             for (int d = 0; d < HDIM; d += 2) {
-                const float q0 = qs[w][d], q1 = qs[w][d + 1];
-                a0 += q0 * Ks[r0][d];
-                a1 += q1 * Ks[r0][d + 1];
-                b0 += q0 * Ks[r1][d];
-                b1 += q1 * Ks[r1][d + 1];
+                const float qa = qs[w][d], qb = qs[w][d + 1];
+                a0 += qa * Ks[r0][d];
+                a1 += qb * Ks[r0][d + 1];
+                b0 += qa * Ks[r1][d];
+                b1 += qb * Ks[r1][d + 1];
             }
-            if (j0 < nk) sc0 = (a0 + a1) / scale;
-            if (j1 < nk) sc1 = (b0 + b1) / scale;
+            if (lane < nk) sc0 = (a0 + a1) / scale;
+            if (lane + 32 < nk) sc1 = (b0 + b1) / scale;
         }
         const float m = warp_max(fmaxf(sc0, sc1));
         const float p0 = lane < nk ? expf(sc0 - m) : 0.f;
@@ -770,7 +766,6 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
 // logits = sum_s P + bias -> device copy + mapped host destination
 __global__ void __launch_bounds__(256) lm_epilogue_kernel(const float* __restrict__ P, int S, long long ps,
                                                           const float* __restrict__ bias,
-                                                          const Plan* __restrict__ plan,
                                                           float* __restrict__ logits) {
     const int r = blockIdx.y;
     const int n = blockIdx.x * 256 + threadIdx.x;
@@ -780,7 +775,17 @@ __global__ void __launch_bounds__(256) lm_epilogue_kernel(const float* __restric
     for (int s = 1; s < S; ++s) v += p[s * ps];
     v += bias[n];
     logits[static_cast<std::size_t>(r) * VOCAB + n] = v;
-    plan->out_ptr[r][n] = v;
+}
+
+// Copies each logits row to its (mapped) host destination; runs on a side
+// stream so the PCIe writes overlap with the next iteration.
+__global__ void __launch_bounds__(256) logits_copy_kernel(const float* __restrict__ logits,
+                                                          float* const* __restrict__ dst) {
+    const int r = blockIdx.y;
+    float* d = dst[r];
+    const float4* src = reinterpret_cast<const float4*>(logits + static_cast<std::size_t>(r) * VOCAB);
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < VOCAB / 4; i += gridDim.x * 256)
+        reinterpret_cast<float4*>(d)[i] = src[i];
 }
 
 __global__ void __launch_bounds__(1024) argmax_kernel(const float* __restrict__ logits, int* __restrict__ out) {
@@ -909,7 +914,12 @@ GpuModel::GpuModel(int device, int kv_slots) : device_(device), kv_slots_(kv_slo
     CK(cudaSetDevice(device_));
     CK(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
     CK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming));
+    for (auto& e : ev_copied_) {
+        CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        CK(cudaEventRecord(e, copy_stream_));
+    }
     set_all_tc_attrs();
     allocate();
 }
@@ -927,10 +937,13 @@ GpuModel::~GpuModel() {
     cudaFree(x_); cudaFree(h_);
     cudaFree(xn_); cudaFree(hn_); cudaFree(ao_); cudaFree(act_);
     cudaFree(tickets_); cudaFree(group_ctr_);
-    cudaFree(part_); cudaFree(logits_);
-    cudaFree(exp_ids_); cudaFree(rlogits_); cudaFree(tok_rows_); cudaFree(assign_tok_); cudaFree(tiles_); cudaFree(num_tiles_);
+    cudaFree(part_); cudaFree(logits_); cudaFree(d_outptr_); cudaFreeHost(h_outptr_);
+    cudaFree(exp_ids_); cudaFree(rlogits_); cudaFree(qkv_); cudaFree(tok_rows_); cudaFree(assign_tok_); cudaFree(tiles_); cudaFree(num_tiles_);
+    cudaStreamSynchronize(copy_stream_);
     cudaEventDestroy(done_);
+    for (auto& e : ev_copied_) cudaEventDestroy(e);
     cudaStreamDestroy(stream_);
+    cudaStreamDestroy(copy_stream_);
 }
 
 void GpuModel::allocate() {
@@ -1006,9 +1019,12 @@ void GpuModel::allocate() {
     CK(cudaMemset(group_ctr_, 0, sizeof(int)));
     part_cap_ = 2 * T * HID * 2;
     CK(cudaMalloc(&part_, part_cap_ * 4));
-    CK(cudaMalloc(&logits_, static_cast<std::size_t>(R_MAX) * VOCAB * 4));
+    CK(cudaMalloc(&logits_, static_cast<std::size_t>(2) * R_MAX * VOCAB * 4));
+    CK(cudaMalloc(&d_outptr_, 2 * R_MAX * sizeof(float*)));
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&h_outptr_), 2 * R_MAX * sizeof(float*), cudaHostAllocPortable));
     CK(cudaMalloc(&exp_ids_, T * sizeof(int2)));
     CK(cudaMalloc(&rlogits_, T * NEXP * sizeof(float)));
+    CK(cudaMalloc(&qkv_, T * QKVDIM * sizeof(float)));
     CK(cudaMalloc(&tok_rows_, T * sizeof(int2)));
     CK(cudaMalloc(&assign_tok_, 2 * T * sizeof(int)));
     CK(cudaMalloc(&tiles_, (2 * T + NEXP) * sizeof(int4)));
@@ -1039,10 +1055,23 @@ void GpuModel::gemm(int which, int mode, const bf16* X, int lda, const int* a_ro
     dispatch_tc(cfg, mode, ((g_one_term_mask >> which) & 1) ? 1 : 2, a, grid_y, s, stream_);
 }
 
-void GpuModel::launch() {
+int GpuModel::launch() {
+    const int buf = static_cast<int>(iter_++ & 1);
     const int T = h_plan_->T, R = h_plan_->R;
     if (T <= 0 || T > T_MAX || R <= 0 || R > R_MAX) throw std::runtime_error("invalid iteration plan");
+    {
+        int n = 0;
+        for (int r = 0; r < R; ++r) {
+            const SeqDesc& sd = h_plan_->seq[r];
+            for (int q = 0; q < sd.n_tok; q += ATT_QC)
+                h_plan_->item[n++] = make_int4(r, q, std::min(ATT_QC, sd.n_tok - q), 0);
+        }
+        h_plan_->n_items = n;
+    }
     CK(cudaMemcpyAsync(d_plan_, h_plan_, sizeof(Plan), cudaMemcpyHostToDevice, stream_));
+    std::memcpy(h_outptr_ + buf * R_MAX, h_plan_->out_ptr, R * sizeof(float*));
+    CK(cudaMemcpyAsync(d_outptr_ + buf * R_MAX, h_outptr_ + buf * R_MAX, R * sizeof(float*), cudaMemcpyHostToDevice,
+                       stream_));
     embed_ln_kernel<<<T, RT, 0, stream_>>>(d_plan_, embed_, layers_[0].ln1_w, layers_[0].ln1_b, x_, xn_);
     const int moe_rows = (2 * T + NEXP - 1) / NEXP;
     const CfgInfo moe_ci = cfg_info(GEMM_TABLE[2][bucket_of(T)].cfg);
@@ -1050,9 +1079,9 @@ void GpuModel::launch() {
     for (int l = 0; l < NLAYER; ++l) {
         const LayerPtrs& L = layers_[l];
         int s = 1;
-        gemm(0, 0, xn_, HID, nullptr, T, L.wqkv, 0, QKVDIM, HID, nullptr, nullptr, T, T, s);
-        attention_kernel<<<dim3(R, NKV), AT, 0, stream_>>>(part_, s, static_cast<long long>(T) * QKVDIM, L.bqkv,
-                                                          d_plan_, rope_, kcache_, vcache_, l, ao_);
+        gemm(0, 2, xn_, HID, nullptr, T, L.wqkv, 0, QKVDIM, HID, nullptr, nullptr, T, T, s, L.bqkv, nullptr, qkv_);
+        attention_kernel<<<dim3(h_plan_->n_items, NKV), AT, 0, stream_>>>(qkv_, d_plan_, rope_, kcache_, vcache_, l,
+                                                                          ao_);
         gemm(1, 2, ao_, QDIM, nullptr, T, L.wo, 0, HID, QDIM, nullptr, nullptr, T, T, s, L.bo, x_, h_);
         ln_route_kernel<<<dim3(T, 4), RT, 0, stream_>>>(h_, L.ln2_w, L.ln2_b, L.gate, hn_, rlogits_, exp_ids_,
                                                          group_ctr_, moe_ci.bt, assign_tok_,
@@ -1069,11 +1098,19 @@ void GpuModel::launch() {
     int s = 1;
     const int* last_tok = reinterpret_cast<const int*>(reinterpret_cast<const char*>(d_plan_) + offsetof(Plan, last_tok));
     gemm(4, 0, xn_, HID, last_tok, R, lm_w_, 0, VOCAB, HID, nullptr, nullptr, R, R, s);
+    float* lg = logits_ + static_cast<std::size_t>(buf) * R_MAX * VOCAB;
+    // the copy of two iterations ago must be done before its buffer is reused
+    CK(cudaStreamWaitEvent(stream_, ev_copied_[buf], 0));
     lm_epilogue_kernel<<<dim3((VOCAB + 255) / 256, R), 256, 0, stream_>>>(part_, s, static_cast<long long>(R) * VOCAB,
-                                                                          lm_b_, d_plan_, logits_);
-    argmax_kernel<<<R, 1024, 0, stream_>>>(logits_, h_next_);
+                                                                          lm_b_, lg);
+    argmax_kernel<<<R, 1024, 0, stream_>>>(lg, h_next_);
     CK(cudaGetLastError());
     CK(cudaEventRecord(done_, stream_));
+    CK(cudaStreamWaitEvent(copy_stream_, done_, 0));
+    logits_copy_kernel<<<dim3(8, R), 256, 0, copy_stream_>>>(lg, d_outptr_ + buf * R_MAX);
+    CK(cudaGetLastError());
+    CK(cudaEventRecord(ev_copied_[buf], copy_stream_));
+    return buf;
 }
 
 void GpuModel::copy_kv(int src, int dst, int npos) {
@@ -1089,6 +1126,8 @@ const int* GpuModel::wait() {
     CK(cudaEventSynchronize(done_));
     return h_next_;
 }
+
+void GpuModel::wait_copy(int buf) { CK(cudaEventSynchronize(ev_copied_[buf])); }
 
 // ---------------------------------------------------------------------------
 // Weight loading (shared by all local GPUs). FP32 tensors are read from the

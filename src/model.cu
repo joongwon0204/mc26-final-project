@@ -206,12 +206,14 @@ private:
             std::vector<SlotInfo> slots(m_->kv_slots());
             std::deque<int> free_q;
             for (int i = 0; i < m_->kv_slots(); ++i) free_q.push_back(i);
-            std::vector<Act> act, fresh;
+            std::vector<Act> act, fresh, finishing;
+            int finishing_buf = 0;
             for (;;) {
                 {
                     std::unique_lock<std::mutex> lk(mu_);
-                    if (act.empty()) cv_.wait(lk, [&] { return closed_ || !inbox_.empty(); });
-                    if (act.empty() && inbox_.empty() && closed_) break;
+                    if (act.empty() && finishing.empty())
+                        cv_.wait(lk, [&] { return closed_ || !inbox_.empty(); });
+                    if (act.empty() && finishing.empty() && inbox_.empty() && closed_) break;
                     int T = static_cast<int>(act.size());
                     while (!inbox_.empty() && !free_q.empty() &&
                            static_cast<int>(act.size() + fresh.size()) < gpu::R_MAX) {
@@ -224,43 +226,61 @@ private:
                         T += L;
                     }
                 }
-                if (act.empty() && fresh.empty()) continue;
-                for (auto& a : fresh) {
-                    a.ctx = take_slot(a.req.tokens, slots, free_q, a.slot);
-                    stats_.reused += a.ctx;
-                    a.out = pool->acquire();
-                }
-
-                gpu::Plan* p = m_->plan();
-                int t = 0, r = 0;
-                for (auto& a : act) {
-                    p->seq[r] = gpu::SeqDesc{a.slot, t, 1, a.ctx};
-                    p->tok_id[t] = a.gen.back();
-                    p->tok_pos[t] = a.ctx;
-                    p->tok_slot[t] = a.slot;
-                    p->last_tok[r] = t;
-                    p->out_ptr[r] = a.out + a.gen.size() * ROW;
-                    ++t;
-                    ++r;
-                }
-                for (auto& a : fresh) {
-                    const int L = static_cast<int>(a.req.tokens.size());
-                    const int m = a.ctx;  // reused prefix positions
-                    p->seq[r] = gpu::SeqDesc{a.slot, t, L - m, m};
-                    for (int i = m; i < L; ++i) {
-                        p->tok_id[t + i - m] = a.req.tokens[i];
-                        p->tok_pos[t + i - m] = i;
-                        p->tok_slot[t + i - m] = a.slot;
+                const bool work = !act.empty() || !fresh.empty();
+                int buf = 0, t = 0, r = 0;
+                double t0 = 0;
+                if (work) {
+                    for (auto& a : fresh) {
+                        a.ctx = take_slot(a.req.tokens, slots, free_q, a.slot);
+                        stats_.reused += a.ctx;
+                        a.out = pool->acquire();
                     }
-                    p->last_tok[r] = t + L - m - 1;
-                    p->out_ptr[r] = a.out;
-                    t += L - m;
-                    ++r;
+                    gpu::Plan* p = m_->plan();
+                    for (auto& a : act) {
+                        p->seq[r] = gpu::SeqDesc{a.slot, t, 1, a.ctx};
+                        p->tok_id[t] = a.gen.back();
+                        p->tok_pos[t] = a.ctx;
+                        p->tok_slot[t] = a.slot;
+                        p->last_tok[r] = t;
+                        p->out_ptr[r] = a.out + a.gen.size() * ROW;
+                        ++t;
+                        ++r;
+                    }
+                    for (auto& a : fresh) {
+                        const int L = static_cast<int>(a.req.tokens.size());
+                        const int m = a.ctx;  // reused prefix positions
+                        p->seq[r] = gpu::SeqDesc{a.slot, t, L - m, m};
+                        for (int i = m; i < L; ++i) {
+                            p->tok_id[t + i - m] = a.req.tokens[i];
+                            p->tok_pos[t + i - m] = i;
+                            p->tok_slot[t + i - m] = a.slot;
+                        }
+                        p->last_tok[r] = t + L - m - 1;
+                        p->out_ptr[r] = a.out;
+                        t += L - m;
+                        ++r;
+                    }
+                    p->T = t;
+                    p->R = r;
+                    t0 = now_s();
+                    buf = m_->launch();
                 }
-                p->T = t;
-                p->R = r;
-                const double t0 = now_s();
-                m_->launch();
+                // Requests finished by the previous iteration: their last logits
+                // row is copied to the host while the new iteration runs.
+                if (!finishing.empty()) {
+                    m_->wait_copy(finishing_buf);
+                    for (Act& a : finishing) {
+                        const int n = static_cast<int>(a.gen.size());
+                        if (n < STEPS) std::memset(a.out + n * ROW, 0, (STEPS - n) * ROW * sizeof(float));
+                        slots[a.slot].busy = false;
+                        free_q.push_back(a.slot);
+                        stats_.seqs++;
+                        sink->complete(a.req.id, a.req.prio, std::move(a.gen), a.out, global_);
+                        load.fetch_sub(1);
+                    }
+                    finishing.clear();
+                }
+                if (!work) continue;
                 const int* next = m_->wait();
                 const double t1 = now_s();
                 stats_.busy += t1 - t0;
@@ -281,21 +301,16 @@ private:
                 }
                 fresh.clear();
                 for (std::size_t i = 0; i < act.size();) {
-                    Act& a = act[i];
-                    const int n = static_cast<int>(a.gen.size());
-                    if (n >= STEPS || a.gen.back() == mc26::EOS_TOKEN_ID) {
-                        if (n < STEPS) std::memset(a.out + n * ROW, 0, (STEPS - n) * ROW * sizeof(float));
-                        slots[a.slot].busy = false;
-                        free_q.push_back(a.slot);
-                        stats_.seqs++;
-                        sink->complete(a.req.id, a.req.prio, std::move(a.gen), a.out, global_);
-                        load.fetch_sub(1);
+                    const int n = static_cast<int>(act[i].gen.size());
+                    if (n >= STEPS || act[i].gen.back() == mc26::EOS_TOKEN_ID) {
+                        finishing.push_back(std::move(act[i]));
                         if (i + 1 != act.size()) act[i] = std::move(act.back());
                         act.pop_back();
                     } else {
                         ++i;
                     }
                 }
+                finishing_buf = buf;
             }
         } catch (const std::exception& e) {
             error_ = e.what();

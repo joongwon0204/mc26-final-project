@@ -39,6 +39,8 @@ constexpr int MAX_POS = 40;   // prompt (<= 32) + 7 fed-back decode tokens
 
 constexpr int T_MAX = 1024;   // tokens per iteration
 constexpr int R_MAX = 128;    // sequences per iteration
+constexpr int ATT_QC = 4;     // query tokens per attention work item
+constexpr int ITEM_MAX = T_MAX / ATT_QC + R_MAX;
 
 struct SeqDesc {
     int slot;       // KV cache slot
@@ -50,13 +52,14 @@ struct SeqDesc {
 // Iteration description. Lives in pinned host memory and is copied to the
 // device before each forward pass.
 struct Plan {
-    int T, R, pad0, pad1;
+    int T, R, n_items, pad1;
     int tok_id[T_MAX];
     int tok_pos[T_MAX];
     int tok_slot[T_MAX];
     int last_tok[R_MAX];
     SeqDesc seq[R_MAX];
     float* out_ptr[R_MAX];  // mapped host destination for this sequence's logits
+    int4 item[ITEM_MAX];    // attention work items: (seq, first query, query count, 0)
 };
 
 struct LayerPtrs {
@@ -83,10 +86,13 @@ public:
     Plan* plan() { return h_plan_; }
     // Enqueues a copy of KV positions [0, npos) of every layer from slot src to slot dst.
     void copy_kv(int src, int dst, int npos);
-    // Launches one forward iteration described by plan() (asynchronous).
-    void launch();
+    // Launches one forward iteration described by plan() (asynchronous) and
+    // returns the logits buffer index whose host copy must be awaited with
+    // wait_copy() before the logits of this iteration are read on the host.
+    int launch();
     // Waits for the last launched iteration; returns next token per sequence.
     const int* wait();
+    void wait_copy(int buf);
 
 private:
     void allocate();
@@ -100,7 +106,12 @@ private:
     int kv_slots_;
     int num_sms_ = 82;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t copy_stream_ = nullptr;
     cudaEvent_t done_ = nullptr;
+    cudaEvent_t ev_copied_[2] = {nullptr, nullptr};
+    unsigned long long iter_ = 0;
+    float** d_outptr_ = nullptr;  // [2][R_MAX] host destinations of the logits rows
+    float** h_outptr_ = nullptr;
 
     // weights
     void* arena_ = nullptr;
@@ -131,9 +142,10 @@ private:
     int* tickets_ = nullptr;  // split-K fixup counters
     int* group_ctr_ = nullptr;
     float* part_ = nullptr; std::size_t part_cap_ = 0;
-    float* logits_ = nullptr;
+    float* logits_ = nullptr;     // [2][R_MAX][VOCAB]
     int2* exp_ids_ = nullptr;
     float* rlogits_ = nullptr;
+    float* qkv_ = nullptr;    // QKV projection with bias [T_MAX][QKVDIM]
     int2* tok_rows_ = nullptr;
     int* assign_tok_ = nullptr;
     int4* tiles_ = nullptr;

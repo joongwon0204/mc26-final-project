@@ -1,9 +1,9 @@
 #!/bin/bash
 set -e
 
-: "${NODES:=1}"
+: "${NODES:=2}"
 : "${PARTITION:=mc}"
-: "${GPUS_PER_NODE:=1}"
+: "${GPUS_PER_NODE:=4}"
 : "${RANKS_PER_NODE:=1}"
 
 # Host-buffer MPI uses native InfiniBand; TCP data fallback is disabled.
