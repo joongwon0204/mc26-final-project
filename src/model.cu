@@ -384,6 +384,8 @@ public:
         if (ndev <= 0) throw std::runtime_error("no CUDA devices");
         const int slots = env_int("MC_SLOTS", 96);
         stats_ = env_int("MC_STATS", 0) != 0;
+        hp_reserve_ = env_int("MC_HP_RESERVE", 1);
+        hp_prio_ = env_int("MC_HP_PRIO", 5);
 
         std::vector<int> counts(size_);
         MPI_Allgather(&ndev, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
@@ -446,9 +448,13 @@ private:
             std::iota(order.begin(), order.end(), 0);
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prios[a] > prios[b]; });
             for (int k : order) {
+                // The first hp_reserve_ GPUs serve only high-priority requests,
+                // which go nowhere else; their batches stay small.
+                const bool hp = prios[k] >= hp_prio_;
                 int best = -1, best_load = 1 << 30;
                 for (int j = 0; j < G; ++j) {
                     const int g = (rr + j) % G;
+                    if (hp_reserve_ > 0 && hp_reserve_ < G && (g < hp_reserve_) != hp) continue;
                     const int l = load_of(g);
                     if (l < best_load) { best_load = l; best = g; }
                 }
@@ -571,6 +577,8 @@ private:
 
     int rank_ = 0, size_ = 1;
     bool stats_ = false;
+    int hp_reserve_ = 1;  // GPUs dedicated to high-priority requests
+    int hp_prio_ = 5;     // priority threshold of "high priority"
     std::vector<GpuRef> gpus_;
     std::vector<std::unique_ptr<gpu::GpuModel>> models_;
     std::vector<std::unique_ptr<Worker>> workers_;
