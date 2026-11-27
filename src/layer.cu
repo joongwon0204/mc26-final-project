@@ -766,17 +766,12 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
                     b0 += qa * Ks[r1][d];
                     b1 += qb * Ks[r1][d + 1];
                 }
-            } else {  // at most 32 keys: one key per lane
-                float a2 = 0.f, a3 = 0.f;
+            } else {  // at most 32 keys: one key per lane (same summation order as above)
 #pragma unroll 8
-                for (int d = 0; d < HDIM; d += 4) {
+                for (int d = 0; d < HDIM; d += 2) {
                     a0 += qs[w][d] * Ks[r0][d];
                     a1 += qs[w][d + 1] * Ks[r0][d + 1];
-                    a2 += qs[w][d + 2] * Ks[r0][d + 2];
-                    a3 += qs[w][d + 3] * Ks[r0][d + 3];
                 }
-                a0 += a2;
-                a1 += a3;
             }
             if (lane < nk) sc0 = (a0 + a1) / scale;
             if (lane + 32 < nk) sc1 = (b0 + b1) / scale;
