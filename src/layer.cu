@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 #define CK(x)                                                                        \
     do {                                                                             \
@@ -235,6 +236,9 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
 
     const int warp = tid >> 5, lane = tid & 31;
     const int wn = warp % C::WN, wt = warp / C::WN;
+    // number of 8-token MMA tiles of this warp that contain valid rows; the rest
+    // are skipped so that tall tiles cost no padding work
+    const int n8v = max(0, min(C::NT8, (rows - wt * C::NT8 * 8 + 7) / 8));
     float acc[C::MT][C::NT8][4];
 #pragma unroll
     for (int i = 0; i < C::MT; ++i)
@@ -243,26 +247,11 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
 #pragma unroll
             for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.f;
 
-    for (int kt = 0; kt < ktiles; ++kt) {
-        cp_async_wait<C::ST - 2>();
-        __syncthreads();
-        {
-            const int nk = kt + C::ST - 1;
-            if (nk < ktiles) load_stage(nk % C::ST, nk);
-            cp_async_commit();
-        }
-        const int st = kt % C::ST;
-        const bf16* ws = Ws + st * C::W_STAGE;
-        const bf16* xs = Xs + st * TERMS * C::X_STAGE;
-        // Tensor-core accumulation truncates; accumulate each stage in a fresh
-        // register tile and fold it into acc with round-to-nearest FP32 adds.
-        float tmp[C::MT][C::NT8][4];
-#pragma unroll
-        for (int i = 0; i < C::MT; ++i)
-#pragma unroll
-            for (int j = 0; j < C::NT8; ++j)
-#pragma unroll
-                for (int q = 0; q < 4; ++q) tmp[i][j][q] = 0.f;
+    // One pipeline stage of MMAs. CHECK skips 8-token tiles without valid rows
+    // (only needed for partially filled row tiles).
+    auto compute_stage = [&](auto check_tag, const bf16* ws, const bf16* xs, float (&tmp)[C::MT][C::NT8][4]) {
+        constexpr bool CHECK = decltype(check_tag)::value;
+        (void)CHECK;
 #pragma unroll
         for (int ks = 0; ks < C::BK / 16; ++ks) {
             unsigned a[C::MT][4];
@@ -274,6 +263,7 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
             if constexpr (C::NT8 >= 2) {
 #pragma unroll
                 for (int j = 0; j < C::NT8; j += 2) {
+                    if (CHECK && j >= n8v) break;
                     const int tok = wt * C::NT8 * 8 + (j + (lane >> 4)) * 8 + (lane & 7);
                     const int col = ks * 16 + ((lane >> 3) & 1) * 8;
 #pragma unroll
@@ -283,7 +273,7 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
 #pragma unroll
                         for (int mt = 0; mt < C::MT; ++mt) {
                             mma_bf16(tmp[mt][j], a[mt], b[0], b[1]);
-                            mma_bf16(tmp[mt][j + 1], a[mt], b[2], b[3]);
+                            if (!CHECK || j + 1 < n8v) mma_bf16(tmp[mt][j + 1], a[mt], b[2], b[3]);
                         }
                     }
                 }
@@ -299,6 +289,31 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
                 }
             }
         }
+    };
+    const bool full = n8v == C::NT8;
+    for (int kt = 0; kt < ktiles; ++kt) {
+        cp_async_wait<C::ST - 2>();
+        __syncthreads();
+        {
+            const int nk = kt + C::ST - 1;
+            if (nk < ktiles) load_stage(nk % C::ST, nk);
+            cp_async_commit();
+        }
+        if (n8v == 0) continue;
+        const int st = kt % C::ST;
+        const bf16* ws = Ws + st * C::W_STAGE;
+        const bf16* xs = Xs + st * TERMS * C::X_STAGE;
+        // Tensor-core accumulation truncates; accumulate each stage in a fresh
+        // register tile and fold it into acc with round-to-nearest FP32 adds.
+        float tmp[C::MT][C::NT8][4];
+#pragma unroll
+        for (int i = 0; i < C::MT; ++i)
+#pragma unroll
+            for (int j = 0; j < C::NT8; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) tmp[i][j][q] = 0.f;
+        if (full) compute_stage(std::false_type{}, ws, xs, tmp);
+        else compute_stage(std::true_type{}, ws, xs, tmp);
 #pragma unroll
         for (int i = 0; i < C::MT; ++i)
 #pragma unroll
@@ -466,7 +481,7 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
     const float* __restrict__ H, const float* __restrict__ lw, const float* __restrict__ lb,
     const float* __restrict__ gate, bf16* __restrict__ HN, float* __restrict__ logits, int2* __restrict__ exp_ids,
     int* __restrict__ counter, int bt, int* __restrict__ assign_tok, int* __restrict__ tok_rows,
-    int4* __restrict__ tiles, int* __restrict__ num_tiles) {
+    int4* __restrict__ tiles, int* __restrict__ num_tiles, int* __restrict__ count_log) {
     __shared__ float red[RT / 32];
     __shared__ float rl[RT / 32][4];
     __shared__ int s_last;
@@ -596,6 +611,8 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
         }
         off[NEXP] = oo;
         *num_tiles = n;
+        if (count_log)
+            for (int i = 0; i < NEXP; ++i) count_log[i] = cnt[i];
     }
     __syncthreads();
     for (int ee = 0; ee < 2; ++ee) {
@@ -886,11 +903,11 @@ constexpr int BUCKET_MAX[NBUCKET] = {1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128
 struct Choice { Cfg cfg; int splits; };
 // BEGIN GEMM_TABLE
 constexpr Choice GEMM_TABLE[5][NBUCKET] = {
-    {{Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A16, 2}, {Cfg::B16, 2}, {Cfg::A32, 8}, {Cfg::A32, 8}, {Cfg::C64, 8}, {Cfg::C64, 8}, {Cfg::B32, 1}, {Cfg::C64, 8}, {Cfg::C64, 8}, {Cfg::C64, 8}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 2}},
-    {{Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::B32, 2}, {Cfg::B16, 1}, {Cfg::C64, 2}, {Cfg::B32, 1}, {Cfg::C64, 4}, {Cfg::C64, 1}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 1}, {Cfg::C64, 2}, {Cfg::C64, 1}},
-    {{Cfg::A8, 2}, {Cfg::A8, 2}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 2}, {Cfg::A8, 2}, {Cfg::A8, 2}, {Cfg::A16, 2}, {Cfg::A16, 2}, {Cfg::A16, 2}, {Cfg::A16, 2}, {Cfg::B32, 2}, {Cfg::B32, 2}, {Cfg::B32, 1}, {Cfg::C64, 4}, {Cfg::C64, 1}, {Cfg::C64, 1}},
-    {{Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::B32, 1}, {Cfg::B32, 1}, {Cfg::B32, 1}, {Cfg::C64, 1}, {Cfg::C64, 1}, {Cfg::C64, 1}},
-    {{Cfg::A8, 2}, {Cfg::A8, 4}, {Cfg::A8, 4}, {Cfg::A8, 4}, {Cfg::A16, 4}, {Cfg::A16, 4}, {Cfg::A32, 2}, {Cfg::A32, 2}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}}
+    {{Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A16, 2}, {Cfg::B16, 2}, {Cfg::A64, 8}, {Cfg::A64, 16}, {Cfg::A64, 8}, {Cfg::C64, 8}, {Cfg::A64, 4}, {Cfg::C64, 16}, {Cfg::A64, 8}, {Cfg::C64, 8}, {Cfg::A64, 4}, {Cfg::A64, 4}, {Cfg::C64, 2}},
+    {{Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::B32, 2}, {Cfg::B32, 2}, {Cfg::C64, 2}, {Cfg::A64, 2}, {Cfg::A64, 4}, {Cfg::A64, 1}, {Cfg::C64, 2}, {Cfg::A64, 2}, {Cfg::A64, 2}, {Cfg::A64, 2}, {Cfg::A64, 1}},
+    {{Cfg::A8, 2}, {Cfg::A8, 2}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 2}, {Cfg::A8, 2}, {Cfg::B16, 2}, {Cfg::A64, 2}, {Cfg::B16, 1}, {Cfg::B32, 2}, {Cfg::A64, 4}, {Cfg::A64, 4}, {Cfg::A64, 4}, {Cfg::A64, 2}, {Cfg::A64, 1}},
+    {{Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A16, 1}, {Cfg::A64, 1}, {Cfg::A16, 1}, {Cfg::B32, 1}, {Cfg::A64, 1}, {Cfg::A64, 1}, {Cfg::A64, 1}, {Cfg::A64, 1}, {Cfg::A64, 1}},
+    {{Cfg::A8, 2}, {Cfg::A8, 4}, {Cfg::A8, 4}, {Cfg::A8, 4}, {Cfg::A16, 4}, {Cfg::A16, 4}, {Cfg::A64, 4}, {Cfg::A64, 2}, {Cfg::A64, 2}, {Cfg::A64, 2}, {Cfg::A64, 1}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}}
 };
 // END GEMM_TABLE
 
@@ -1025,6 +1042,8 @@ void GpuModel::allocate() {
     CK(cudaMalloc(&exp_ids_, T * sizeof(int2)));
     CK(cudaMalloc(&rlogits_, T * NEXP * sizeof(float)));
     CK(cudaMalloc(&qkv_, T * QKVDIM * sizeof(float)));
+    if (const char* v = std::getenv("MC_STATS"); v && std::atoi(v) >= 3)
+        CK(cudaHostAlloc(reinterpret_cast<void**>(&count_log_), NLAYER * NEXP * sizeof(int), cudaHostAllocMapped | cudaHostAllocPortable));
     CK(cudaMalloc(&tok_rows_, T * sizeof(int2)));
     CK(cudaMalloc(&assign_tok_, 2 * T * sizeof(int)));
     CK(cudaMalloc(&tiles_, (2 * T + NEXP) * sizeof(int4)));
@@ -1085,7 +1104,8 @@ int GpuModel::launch() {
         gemm(1, 2, ao_, QDIM, nullptr, T, L.wo, 0, HID, QDIM, nullptr, nullptr, T, T, s, L.bo, x_, h_);
         ln_route_kernel<<<dim3(T, 4), RT, 0, stream_>>>(h_, L.ln2_w, L.ln2_b, L.gate, hn_, rlogits_, exp_ids_,
                                                          group_ctr_, moe_ci.bt, assign_tok_,
-                                                         reinterpret_cast<int*>(tok_rows_), tiles_, num_tiles_);
+                                                         reinterpret_cast<int*>(tok_rows_), tiles_, num_tiles_,
+                                                         count_log_ ? count_log_ + l * NEXP : nullptr);
         gemm(2, 1, hn_, HID, assign_tok_, 2 * T, L.w13, static_cast<long long>(HID) * 2 * INTER, 2 * INTER, HID,
              tiles_, num_tiles_, moe_rows, 2 * T, s);
         gemm(3, 0, act_, INTER, nullptr, 2 * T, L.w2, static_cast<long long>(INTER) * HID, HID, INTER, tiles_,

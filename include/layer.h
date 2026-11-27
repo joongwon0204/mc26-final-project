@@ -146,6 +146,9 @@ private:
     int2* exp_ids_ = nullptr;
     float* rlogits_ = nullptr;
     float* qkv_ = nullptr;    // QKV projection with bias [T_MAX][QKVDIM]
+public:
+    int* count_log_ = nullptr; // debug: per-layer expert token counts of the last iteration (mapped)
+private:
     int2* tok_rows_ = nullptr;
     int* assign_tok_ = nullptr;
     int4* tiles_ = nullptr;

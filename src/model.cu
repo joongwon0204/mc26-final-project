@@ -108,6 +108,7 @@ struct WorkerStats {
     int max_T = 0;
     long reused = 0;
     std::vector<IterRec> timeline;
+    std::vector<int> counts;  // per iteration: T then NLAYER*NEXP expert counts
 };
 
 class Worker {
@@ -285,6 +286,10 @@ private:
                 const double t1 = now_s();
                 stats_.busy += t1 - t0;
                 stats_.timeline.push_back(IterRec{t0, t1, t, r, static_cast<int>(fresh.size())});
+                if (m_->count_log_) {
+                    stats_.counts.push_back(t);
+                    stats_.counts.insert(stats_.counts.end(), m_->count_log_, m_->count_log_ + gpu::NLAYER * gpu::NEXP);
+                }
                 stats_.iters++;
                 stats_.tokens += t;
                 stats_.max_T = std::max(stats_.max_T, t);
@@ -495,6 +500,17 @@ private:
                 if (recs[i].gpu >= 0)
                     std::fprintf(f, "%zu,%d,%d,%.6f,%.6f\n", i, recs[i].prio, recs[i].gpu,
                                  (recs[i].t_deq - epoch) * 1e3, (recs[i].t_done - epoch) * 1e3);
+            std::fclose(f);
+        }
+        f = std::fopen("prof/counts.txt", "w");
+        if (f) {
+            for (std::size_t g = 0; g < workers_.size(); ++g) {
+                const std::vector<int>& c = workers_[g]->stats().counts;
+                for (std::size_t i = 0; i + 1 + gpu::NLAYER * gpu::NEXP <= c.size(); i += 1 + gpu::NLAYER * gpu::NEXP) {
+                    for (std::size_t k = 0; k <= gpu::NLAYER * gpu::NEXP; ++k) std::fprintf(f, "%d ", c[i + k]);
+                    std::fprintf(f, "\n");
+                }
+            }
             std::fclose(f);
         }
         f = std::fopen("prof/iter.csv", "w");
