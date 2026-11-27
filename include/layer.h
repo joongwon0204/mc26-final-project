@@ -40,7 +40,7 @@ constexpr int MAX_POS = 40;   // prompt (<= 32) + 7 fed-back decode tokens
 constexpr int T_MAX = 1024;   // tokens per iteration
 constexpr int R_MAX = 128;    // sequences per iteration
 constexpr int ATT_QC = 4;     // query tokens per attention work item
-constexpr int ITEM_MAX = T_MAX / ATT_QC + R_MAX;
+constexpr int ITEM_MAX = T_MAX / ATT_QC + 2 * R_MAX;
 
 struct SeqDesc {
     int slot;       // KV cache slot
@@ -59,7 +59,7 @@ struct Plan {
     int last_tok[R_MAX];
     SeqDesc seq[R_MAX];
     float* out_ptr[R_MAX];  // mapped host destination for this sequence's logits
-    int4 item[ITEM_MAX];    // attention work items: (seq, first query, query count, 0)
+    int4 item[ITEM_MAX];    // attention work items: (seq, first query, query count, first query whose K/V it writes)
 };
 
 struct LayerPtrs {
@@ -100,7 +100,8 @@ private:
     // mode 2: out = (C + bias) + resid
     void gemm(int which, int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W, long long w_stride_e,
               int N, int K, const int4* tiles, const int* num_tiles, int rows_per_group, int rows_total,
-              int& splits, const float* bias = nullptr, const float* resid = nullptr, float* out = nullptr);
+              int& splits, const float* bias = nullptr, const float* resid = nullptr, float* out = nullptr,
+              const int* resid_rows = nullptr);
 
     int device_;
     int kv_slots_;

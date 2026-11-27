@@ -127,6 +127,7 @@ struct TcArgs {
     const int4* tiles; const int* num_tiles;
     bf16* act; int* tickets;
     const float* bias; const float* resid; float* out;  // mode 2: out = (C + bias) [+ resid]
+    const int* resid_rows;                              // optional gather of residual rows
 };
 
 template <int WN_, int WT_, int MT_, int NT8_, int BK_, int ST_>
@@ -395,7 +396,8 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
                 float4 h;
                 h.x = a.x + b.x; h.y = a.y + b.y; h.z = a.z + b.z; h.w = a.w + b.w;
                 if (g.resid) {
-                    const float4 r = *reinterpret_cast<const float4*>(g.resid + o);
+                    const int rrow = g.resid_rows ? g.resid_rows[row0 + tk] : row0 + tk;
+                    const float4 r = *reinterpret_cast<const float4*>(g.resid + static_cast<std::size_t>(rrow) * g.N + n0 + c4);
                     h.x += r.x; h.y += r.y; h.z += r.z; h.w += r.w;
                 }
                 *reinterpret_cast<float4*>(g.out + o) = h;
@@ -684,11 +686,12 @@ constexpr int AT = 128;
 constexpr int KPAD = HDIM + 1;  // padded K rows: lane-per-key reads are conflict free
 __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__ QKV, const Plan* __restrict__ plan,
                                                        const float2* __restrict__ rope, float* __restrict__ kc,
-                                                       float* __restrict__ vc, int layer, bf16* __restrict__ AO) {
+                                                       float* __restrict__ vc, int layer, bf16* __restrict__ AO,
+                                                       int item_base, int compact) {
     __shared__ float Ks[MAX_POS][KPAD];
     __shared__ __align__(16) float Vs[MAX_POS][HDIM];
     __shared__ __align__(16) float qs[AT / 32][HDIM];
-    const int4 item = plan->item[blockIdx.x];  // (seq, q_begin, q_count, 0)
+    const int4 item = plan->item[item_base + blockIdx.x];  // (seq, q_begin, q_count, first written query)
     const SeqDesc sd = plan->seq[item.x];
     const int g = blockIdx.y;
     const int q0 = item.y, qn = item.z;
@@ -716,7 +719,7 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
                 k4.z = x.z * c2.x + xp.z * c2.y; k4.w = x.w * c3.x + xp.w * c3.y;
             }
             v4 = *reinterpret_cast<const float4*>(row + QDIM + KVDIM + g * HDIM + c);
-            if (pp >= sd.pos_begin + q0) {  // this chunk owns the cache write
+            if (pp >= sd.pos_begin + item.w) {  // this item owns the cache write
                 *reinterpret_cast<float4*>(kc + base + pp * KVDIM + c) = k4;
                 *reinterpret_cast<float4*>(vc + base + pp * KVDIM + c) = v4;
             }
@@ -775,7 +778,8 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
             const float4 v = *reinterpret_cast<const float4*>(&Vs[j][lane * 4]);
             o.x += pj * v.x; o.y += pj * v.y; o.z += pj * v.z; o.w += pj * v.w;
         }
-        split_store4(o, AO + static_cast<std::size_t>(t) * QDIM + h * HDIM + lane * 4, AO_PLANE);
+        const int orow = compact ? item.x : t;  // compact: one output row per sequence
+        split_store4(o, AO + static_cast<std::size_t>(orow) * QDIM + h * HDIM + lane * 4, AO_PLANE);
         __syncwarp();
     }
 }
@@ -1052,7 +1056,8 @@ void GpuModel::allocate() {
 
 void GpuModel::gemm(int which, int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W,
                     long long w_stride_e, int N, int K, const int4* tiles, const int* num_tiles, int rows_per_group,
-                    int rows_total, int& splits, const float* bias, const float* resid, float* out) {
+                    int rows_total, int& splits, const float* bias, const float* resid, float* out,
+                    const int* resid_rows) {
     (void)rows_per_group;
     // grouped GEMMs are indexed by the iteration token count T = rows_total / 2
     const Choice ch = GEMM_TABLE[which][bucket_of(tiles ? rows_total / 2 : M)];
@@ -1070,7 +1075,7 @@ void GpuModel::gemm(int which, int mode, const bf16* X, int lda, const int* a_ro
     a.P = part_; a.p_stride = static_cast<long long>(rows_total) * N;
     a.tiles = tiles; a.num_tiles = num_tiles;
     a.act = act_; a.tickets = tickets_;
-    a.bias = bias; a.resid = resid; a.out = out;
+    a.bias = bias; a.resid = resid; a.out = out; a.resid_rows = resid_rows;
     dispatch_tc(cfg, mode, ((g_one_term_mask >> which) & 1) ? 1 : 2, a, grid_y, s, stream_);
 }
 
@@ -1083,41 +1088,56 @@ int GpuModel::launch() {
         for (int r = 0; r < R; ++r) {
             const SeqDesc& sd = h_plan_->seq[r];
             for (int q = 0; q < sd.n_tok; q += ATT_QC)
-                h_plan_->item[n++] = make_int4(r, q, std::min(ATT_QC, sd.n_tok - q), 0);
+                h_plan_->item[n++] = make_int4(r, q, std::min(ATT_QC, sd.n_tok - q), q);
         }
         h_plan_->n_items = n;
+        // last layer: only the final token of each sequence needs attention output
+        for (int r = 0; r < R; ++r) {
+            const SeqDesc& sd = h_plan_->seq[r];
+            h_plan_->item[n + r] = make_int4(r, sd.n_tok - 1, 1, 0);
+        }
     }
     CK(cudaMemcpyAsync(d_plan_, h_plan_, sizeof(Plan), cudaMemcpyHostToDevice, stream_));
     std::memcpy(h_outptr_ + buf * R_MAX, h_plan_->out_ptr, R * sizeof(float*));
     CK(cudaMemcpyAsync(d_outptr_ + buf * R_MAX, h_outptr_ + buf * R_MAX, R * sizeof(float*), cudaMemcpyHostToDevice,
                        stream_));
     embed_ln_kernel<<<T, RT, 0, stream_>>>(d_plan_, embed_, layers_[0].ln1_w, layers_[0].ln1_b, x_, xn_);
-    const int moe_rows = (2 * T + NEXP - 1) / NEXP;
-    const CfgInfo moe_ci = cfg_info(GEMM_TABLE[2][bucket_of(T)].cfg);
-    if (cfg_info(GEMM_TABLE[3][bucket_of(T)].cfg).bt != moe_ci.bt) throw std::runtime_error("expert GEMM tile mismatch");
+    const int* last_tok = reinterpret_cast<const int*>(reinterpret_cast<const char*>(d_plan_) + offsetof(Plan, last_tok));
     for (int l = 0; l < NLAYER; ++l) {
         const LayerPtrs& L = layers_[l];
+        // In the last layer only the final token of every sequence continues
+        // past attention (its K/V are still written for every position), so
+        // the rest of the layer runs on R compact rows.
+        const bool last = l + 1 == NLAYER;
+        const int TL = last ? R : T;
+        const int moe_rows = (2 * TL + NEXP - 1) / NEXP;
+        const CfgInfo moe_ci = cfg_info(GEMM_TABLE[2][bucket_of(TL)].cfg);
+        if (cfg_info(GEMM_TABLE[3][bucket_of(TL)].cfg).bt != moe_ci.bt) throw std::runtime_error("expert GEMM tile mismatch");
         int s = 1;
         gemm(0, 2, xn_, HID, nullptr, T, L.wqkv, 0, QKVDIM, HID, nullptr, nullptr, T, T, s, L.bqkv, nullptr, qkv_);
-        attention_kernel<<<dim3(h_plan_->n_items, NKV), AT, 0, stream_>>>(qkv_, d_plan_, rope_, kcache_, vcache_, l,
-                                                                          ao_);
-        gemm(1, 2, ao_, QDIM, nullptr, T, L.wo, 0, HID, QDIM, nullptr, nullptr, T, T, s, L.bo, x_, h_);
-        ln_route_kernel<<<dim3(T, 4), RT, 0, stream_>>>(h_, L.ln2_w, L.ln2_b, L.gate, hn_, rlogits_, exp_ids_,
-                                                         group_ctr_, moe_ci.bt, assign_tok_,
-                                                         reinterpret_cast<int*>(tok_rows_), tiles_, num_tiles_,
-                                                         count_log_ ? count_log_ + l * NEXP : nullptr);
-        gemm(2, 1, hn_, HID, assign_tok_, 2 * T, L.w13, static_cast<long long>(HID) * 2 * INTER, 2 * INTER, HID,
-             tiles_, num_tiles_, moe_rows, 2 * T, s);
-        gemm(3, 0, act_, INTER, nullptr, 2 * T, L.w2, static_cast<long long>(INTER) * HID, HID, INTER, tiles_,
-             num_tiles_, moe_rows, 2 * T, s);
-        const float* nw = l + 1 < NLAYER ? layers_[l + 1].ln1_w : norm_w_;
-        const float* nb = l + 1 < NLAYER ? layers_[l + 1].ln1_b : norm_b_;
-        moe_epilogue_ln_kernel<<<T, RT, 0, stream_>>>(part_, s, static_cast<long long>(2 * T) * HID, tok_rows_, h_,
-                                                       nw, nb, x_, xn_);
+        if (!last)
+            attention_kernel<<<dim3(h_plan_->n_items, NKV), AT, 0, stream_>>>(qkv_, d_plan_, rope_, kcache_, vcache_,
+                                                                              l, ao_, 0, 0);
+        else
+            attention_kernel<<<dim3(R, NKV), AT, 0, stream_>>>(qkv_, d_plan_, rope_, kcache_, vcache_, l, ao_,
+                                                               h_plan_->n_items, 1);
+        gemm(1, 2, ao_, QDIM, nullptr, TL, L.wo, 0, HID, QDIM, nullptr, nullptr, TL, TL, s, L.bo, x_, h_,
+             last ? last_tok : nullptr);
+        ln_route_kernel<<<dim3(TL, 4), RT, 0, stream_>>>(h_, L.ln2_w, L.ln2_b, L.gate, hn_, rlogits_, exp_ids_,
+                                                          group_ctr_, moe_ci.bt, assign_tok_,
+                                                          reinterpret_cast<int*>(tok_rows_), tiles_, num_tiles_,
+                                                          count_log_ ? count_log_ + l * NEXP : nullptr);
+        gemm(2, 1, hn_, HID, assign_tok_, 2 * TL, L.w13, static_cast<long long>(HID) * 2 * INTER, 2 * INTER, HID,
+             tiles_, num_tiles_, moe_rows, 2 * TL, s);
+        gemm(3, 0, act_, INTER, nullptr, 2 * TL, L.w2, static_cast<long long>(INTER) * HID, HID, INTER, tiles_,
+             num_tiles_, moe_rows, 2 * TL, s);
+        const float* nw = !last ? layers_[l + 1].ln1_w : norm_w_;
+        const float* nb = !last ? layers_[l + 1].ln1_b : norm_b_;
+        moe_epilogue_ln_kernel<<<TL, RT, 0, stream_>>>(part_, s, static_cast<long long>(2 * TL) * HID, tok_rows_, h_,
+                                                        nw, nb, x_, xn_);
     }
     int s = 1;
-    const int* last_tok = reinterpret_cast<const int*>(reinterpret_cast<const char*>(d_plan_) + offsetof(Plan, last_tok));
-    gemm(4, 0, xn_, HID, last_tok, R, lm_w_, 0, VOCAB, HID, nullptr, nullptr, R, R, s);
+    gemm(4, 0, xn_, HID, nullptr, R, lm_w_, 0, VOCAB, HID, nullptr, nullptr, R, R, s);
     float* lg = logits_ + static_cast<std::size_t>(buf) * R_MAX * VOCAB;
     // the copy of two iterations ago must be done before its buffer is reused
     CK(cudaStreamWaitEvent(stream_, ev_copied_[buf], 0));
