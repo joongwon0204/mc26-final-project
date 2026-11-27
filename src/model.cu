@@ -9,11 +9,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -38,7 +40,14 @@ constexpr int HDR_INTS = 16;
 constexpr std::size_t SLOT_FLOATS = OUT_FLOATS + HDR_INTS;
 constexpr std::size_t SLOT_BYTES = SLOT_FLOATS * sizeof(float);
 
-enum Tag { TAG_REQ = 11, TAG_CLOSE = 12, TAG_RESULT = 13, TAG_DONE = 14 };
+enum Tag { TAG_REQ = 11, TAG_CLOSE = 12, TAG_RESULT = 13, TAG_DONE = 14, TAG_STATUS = 15 };
+
+// Iteration time model (ms) fitted on measured timelines; only used to
+// estimate when a GPU's current iteration ends (dispatch tie-break).
+static double predict_iter_ms(int T, int R) {
+    const double E = 16.0 * (1.0 - std::pow(14.0 / 16.0, T));
+    return 3.29 + 0.311 * E + 0.078 * T + 0.0267 * R;
+}
 
 static int env_int(const char* name, int def) {
     const char* v = std::getenv(name);
@@ -143,6 +152,8 @@ public:
     const WorkerStats& stats() const { return stats_; }
 
     std::atomic<int> load{0};
+    std::atomic<double> est_end{0.0};  // estimated end of the running iteration (local clock, s)
+    std::function<void(int, double)> on_iteration;  // (gpu, remaining seconds), may be empty
 
 private:
     struct Act {
@@ -265,6 +276,9 @@ private:
                     p->R = r;
                     t0 = now_s();
                     buf = m_->launch();
+                    const double rem = predict_iter_ms(t, r) * 1e-3;
+                    est_end.store(t0 + rem);
+                    if (on_iteration) on_iteration(global_, rem);
                 }
                 // Requests finished by the previous iteration: their last logits
                 // row is copied to the host while the new iteration runs.
@@ -411,7 +425,8 @@ public:
         for (int r = 0; r < rank_; ++r) base += counts[r];
         for (int d = 0; d < ndev; ++d) workers_.emplace_back(new Worker(models_[d].get(), base + d));
         remote_load_.reset(new std::atomic<int>[gpus_.size()]);
-        for (std::size_t i = 0; i < gpus_.size(); ++i) remote_load_[i] = 0;
+        remote_end_.reset(new std::atomic<double>[gpus_.size()]);
+        for (std::size_t i = 0; i < gpus_.size(); ++i) { remote_load_[i] = 0; remote_end_[i] = 0.0; }
     }
 
     void run() {
@@ -426,8 +441,14 @@ private:
         if (gpus_[g].rank == 0) return workers_[gpus_[g].local]->load.load();
         return remote_load_[g].load();
     }
+    double end_of(int g) const {
+        if (gpus_[g].rank == 0) return workers_[gpus_[g].local]->est_end.load();
+        return remote_end_[g].load();
+    }
 
     void run_root() {
+        for (std::size_t i = 0; i < gpus_.size(); ++i) remote_end_[i] = 0.0;
+        for (auto& w : workers_) w->est_end = 0.0;
         LocalSink sink(pool_.get());
         for (auto& w : workers_) w->start(&sink, pool_.get());
         std::thread receiver;
@@ -456,12 +477,16 @@ private:
                 // The first hp_reserve_ GPUs serve only high-priority requests,
                 // which go nowhere else; their batches stay small.
                 const bool hp = prios[k] >= hp_prio_;
+                // least loaded GPU; ties go to the one whose iteration ends first
                 int best = -1, best_load = 1 << 30;
+                double best_end = 0;
+                const double now = now_s();
                 for (int j = 0; j < G; ++j) {
                     const int g = (rr + j) % G;
                     if (hp_reserve_ > 0 && hp_reserve_ < G && (g < hp_reserve_) != hp) continue;
                     const int l = load_of(g);
-                    if (l < best_load) { best_load = l; best = g; }
+                    const double e = std::max(now, end_of(g));
+                    if (l < best_load || (l == best_load && e < best_end)) { best_load = l; best = g; best_end = e; }
                 }
                 rr = (rr + 1) % G;
                 Request req;
@@ -535,6 +560,13 @@ private:
                 --pending_done;
                 continue;
             }
+            if (st.MPI_TAG == TAG_STATUS) {
+                double msg[2];
+                MPI_Recv(msg, 2, MPI_DOUBLE, st.MPI_SOURCE, TAG_STATUS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                const int g = static_cast<int>(msg[0]);
+                if (g >= 0 && g < static_cast<int>(gpus_.size())) remote_end_[g].store(now_s() + msg[1]);
+                continue;
+            }
             if (st.MPI_TAG != TAG_RESULT) throw std::runtime_error("unexpected MPI tag on rank 0");
             float* buf = pool_->acquire();
             MPI_Recv(buf, static_cast<int>(SLOT_BYTES), MPI_BYTE, st.MPI_SOURCE, TAG_RESULT, MPI_COMM_WORLD,
@@ -555,6 +587,12 @@ private:
 
     void run_remote() {
         RemoteSink sink(pool_.get());
+        for (auto& w : workers_) {
+            w->on_iteration = [](int gpu, double rem) {
+                const double msg[2] = {static_cast<double>(gpu), rem};
+                MPI_Send(msg, 2, MPI_DOUBLE, 0, TAG_STATUS, MPI_COMM_WORLD);
+            };
+        }
         for (auto& w : workers_) w->start(&sink, pool_.get());
         std::vector<int> buf(64);
         for (;;) {
@@ -600,6 +638,7 @@ private:
     std::vector<std::unique_ptr<Worker>> workers_;
     std::unique_ptr<OutputPool> pool_;
     std::unique_ptr<std::atomic<int>[]> remote_load_;
+    std::unique_ptr<std::atomic<double>[]> remote_end_;  // rank-0 clock
 };
 
 }  // namespace engine
