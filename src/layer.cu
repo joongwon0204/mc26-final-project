@@ -931,6 +931,7 @@ std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a;
 // GpuModel
 // ---------------------------------------------------------------------------
 GpuModel::GpuModel(int device, int kv_slots) : device_(device), kv_slots_(kv_slots) {
+    if (const char* v = std::getenv("MC_GRAPHS")) use_graphs_ = std::atoi(v) != 0;
     if (const char* v = std::getenv("MC_T1")) g_one_term_mask = std::atoi(v);
     CK(cudaSetDevice(device_));
     CK(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
@@ -961,6 +962,9 @@ GpuModel::~GpuModel() {
     cudaFree(part_); cudaFree(logits_); cudaFree(d_outptr_); cudaFreeHost(h_outptr_);
     cudaFree(exp_ids_); cudaFree(rlogits_); cudaFree(qkv_); cudaFree(tok_rows_); cudaFree(assign_tok_); cudaFree(tiles_); cudaFree(num_tiles_);
     cudaStreamSynchronize(copy_stream_);
+    for (auto& per_buf : graphs_)
+        for (auto& ge : per_buf)
+            if (ge) cudaGraphExecDestroy(ge);
     cudaEventDestroy(done_);
     for (auto& e : ev_copied_) cudaEventDestroy(e);
     cudaStreamDestroy(stream_);
@@ -1097,9 +1101,55 @@ int GpuModel::launch() {
             h_plan_->item[n + r] = make_int4(r, sd.n_tok - 1, 1, 0);
         }
     }
-    CK(cudaMemcpyAsync(d_plan_, h_plan_, sizeof(Plan), cudaMemcpyHostToDevice, stream_));
     std::memcpy(h_outptr_ + buf * R_MAX, h_plan_->out_ptr, R * sizeof(float*));
-    CK(cudaMemcpyAsync(d_outptr_ + buf * R_MAX, h_outptr_ + buf * R_MAX, R * sizeof(float*), cudaMemcpyHostToDevice,
+    // the copy of two iterations ago must be done before its logits buffer is reused
+    CK(cudaStreamWaitEvent(stream_, ev_copied_[buf], 0));
+    // Decode-only iterations (one token per sequence) are fully determined by R:
+    // replay a captured CUDA graph to cut per-kernel launch gaps.
+    const bool decode_only = (T == R);
+    if (use_graphs_ && decode_only) {
+        cudaGraphExec_t& ge = graphs_[buf][R];
+        if (!ge) {
+            cudaGraph_t gph;
+            CK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+            enqueue_forward(buf, T, R, h_plan_->n_items);
+            CK(cudaStreamEndCapture(stream_, &gph));
+            CK(cudaGraphInstantiate(&ge, gph, 0));
+            CK(cudaGraphDestroy(gph));
+        }
+        CK(cudaGraphLaunch(ge, stream_));
+    } else {
+        enqueue_forward(buf, T, R, h_plan_->n_items);
+    }
+    float* lg = logits_ + static_cast<std::size_t>(buf) * R_MAX * VOCAB;
+    CK(cudaEventRecord(done_, stream_));
+    CK(cudaStreamWaitEvent(copy_stream_, done_, 0));
+    logits_copy_kernel<<<dim3(8, R), 256, 0, copy_stream_>>>(lg, d_outptr_ + buf * R_MAX);
+    CK(cudaGetLastError());
+    CK(cudaEventRecord(ev_copied_[buf], copy_stream_));
+    return buf;
+}
+
+void GpuModel::precapture(int rmax) {
+    if (!use_graphs_) return;
+    CK(cudaSetDevice(device_));
+    rmax = std::min(rmax, R_MAX);
+    for (int R = 1; R <= rmax; ++R)
+        for (int buf = 0; buf < 2; ++buf) {
+            cudaGraphExec_t& ge = graphs_[buf][R];
+            if (ge) continue;
+            cudaGraph_t gph;
+            CK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+            enqueue_forward(buf, R, R, R);  // decode-only: T = R, one attention item per sequence
+            CK(cudaStreamEndCapture(stream_, &gph));
+            CK(cudaGraphInstantiate(&ge, gph, 0));
+            CK(cudaGraphDestroy(gph));
+        }
+}
+
+void GpuModel::enqueue_forward(int buf, int T, int R, int n_items) {
+    CK(cudaMemcpyAsync(d_plan_, h_plan_, sizeof(Plan), cudaMemcpyHostToDevice, stream_));
+    CK(cudaMemcpyAsync(d_outptr_ + buf * R_MAX, h_outptr_ + buf * R_MAX, R_MAX * sizeof(float*), cudaMemcpyHostToDevice,
                        stream_));
     embed_ln_kernel<<<T, RT, 0, stream_>>>(d_plan_, embed_, layers_[0].ln1_w, layers_[0].ln1_b, x_, xn_);
     const int* last_tok = reinterpret_cast<const int*>(reinterpret_cast<const char*>(d_plan_) + offsetof(Plan, last_tok));
@@ -1116,11 +1166,11 @@ int GpuModel::launch() {
         int s = 1;
         gemm(0, 2, xn_, HID, nullptr, T, L.wqkv, 0, QKVDIM, HID, nullptr, nullptr, T, T, s, L.bqkv, nullptr, qkv_);
         if (!last)
-            attention_kernel<<<dim3(h_plan_->n_items, NKV), AT, 0, stream_>>>(qkv_, d_plan_, rope_, kcache_, vcache_,
+            attention_kernel<<<dim3(n_items, NKV), AT, 0, stream_>>>(qkv_, d_plan_, rope_, kcache_, vcache_,
                                                                               l, ao_, 0, 0);
         else
             attention_kernel<<<dim3(R, NKV), AT, 0, stream_>>>(qkv_, d_plan_, rope_, kcache_, vcache_, l, ao_,
-                                                               h_plan_->n_items, 1);
+                                                               n_items, 1);
         gemm(1, 2, ao_, QDIM, nullptr, TL, L.wo, 0, HID, QDIM, nullptr, nullptr, TL, TL, s, L.bo, x_, h_,
              last ? last_tok : nullptr);
         ln_route_kernel<<<dim3(TL, 4), RT, 0, stream_>>>(h_, L.ln2_w, L.ln2_b, L.gate, hn_, rlogits_, exp_ids_,
@@ -1139,18 +1189,10 @@ int GpuModel::launch() {
     int s = 1;
     gemm(4, 0, xn_, HID, nullptr, R, lm_w_, 0, VOCAB, HID, nullptr, nullptr, R, R, s);
     float* lg = logits_ + static_cast<std::size_t>(buf) * R_MAX * VOCAB;
-    // the copy of two iterations ago must be done before its buffer is reused
-    CK(cudaStreamWaitEvent(stream_, ev_copied_[buf], 0));
     lm_epilogue_kernel<<<dim3((VOCAB + 255) / 256, R), 256, 0, stream_>>>(part_, s, static_cast<long long>(R) * VOCAB,
                                                                           lm_b_, lg);
     argmax_kernel<<<R, 1024, 0, stream_>>>(lg, h_next_);
     CK(cudaGetLastError());
-    CK(cudaEventRecord(done_, stream_));
-    CK(cudaStreamWaitEvent(copy_stream_, done_, 0));
-    logits_copy_kernel<<<dim3(8, R), 256, 0, copy_stream_>>>(lg, d_outptr_ + buf * R_MAX);
-    CK(cudaGetLastError());
-    CK(cudaEventRecord(ev_copied_[buf], copy_stream_));
-    return buf;
 }
 
 void GpuModel::copy_kv(int src, int dst, int npos) {

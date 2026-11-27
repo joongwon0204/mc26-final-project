@@ -420,6 +420,12 @@ public:
             ModelLoader loader(path);
             gpu::GpuModel::load_all(loader, raw);
         }
+        {
+            const int rmax = env_int("MC_GRAPH_RMAX", 64);
+            std::vector<std::thread> th;
+            for (gpu::GpuModel* m : raw) th.emplace_back([m, rmax] { m->precapture(rmax); });
+            for (auto& t : th) t.join();
+        }
         pool_.reset(new OutputPool(rank_ == 0 ? 1280 : 512));
         int base = 0;
         for (int r = 0; r < rank_; ++r) base += counts[r];

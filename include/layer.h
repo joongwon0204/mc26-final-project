@@ -84,6 +84,9 @@ public:
     int device() const { return device_; }
     int kv_slots() const { return kv_slots_; }
     Plan* plan() { return h_plan_; }
+    // Captures the CUDA graphs of decode-only iterations with R = 1..rmax
+    // sequences (kernel launch configuration only; nothing is executed).
+    void precapture(int rmax);
     // Enqueues a copy of KV positions [0, npos) of every layer from slot src to slot dst.
     void copy_kv(int src, int dst, int npos);
     // Launches one forward iteration described by plan() (asynchronous) and
@@ -96,6 +99,7 @@ public:
 
 private:
     void allocate();
+    void enqueue_forward(int buf, int T, int R, int n_items);
     // mode 0: write split-K partials to part_; mode 1: W13 -> silu(gate)*up into act planes;
     // mode 2: out = (C + bias) + resid
     void gemm(int which, int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W, long long w_stride_e,
@@ -111,6 +115,8 @@ private:
     cudaEvent_t done_ = nullptr;
     cudaEvent_t ev_copied_[2] = {nullptr, nullptr};
     unsigned long long iter_ = 0;
+    bool use_graphs_ = true;
+    cudaGraphExec_t graphs_[2][R_MAX + 1] = {};  // decode-only iterations, by logits buffer and R
     float** d_outptr_ = nullptr;  // [2][R_MAX] host destinations of the logits rows
     float** h_outptr_ = nullptr;
 
