@@ -125,6 +125,7 @@ struct TcArgs {
     float* P; long long p_stride;
     const int4* tiles; const int* num_tiles;
     bf16* act; int* tickets;
+    const float* bias; const float* resid; float* out;  // mode 2: out = (C + bias) + resid
 };
 
 template <int WN_, int WT_, int MT_, int NT8_, int BK_, int ST_>
@@ -332,8 +333,9 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
                 *reinterpret_cast<const float4*>(Cs + tk * C::EPI_LD + c4);
         }
     }
-    if (MODE == 1) {
+    if (MODE != 0) {
         if (gridDim.z > 1) {
+            // split-K fixup: the last CTA of this tile sums the partials in a fixed order
             __shared__ int s_last;
             __threadfence();
             __syncthreads();
@@ -358,25 +360,47 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
             }
             __syncthreads();
         }
-        // rows 16j..16j+7 are gate units 8j..8j+7, rows 16j+8..16j+15 the matching up units
-        constexpr int UNITS = C::BN / 2;
-        for (int idx = tid; idx < rows * UNITS; idx += C::NTH) {
-            const int tk = idx / UNITS, ul = idx % UNITS;
-            const int gc = (ul >> 3) * 16 + (ul & 7);
-            const float gv = Cs[tk * C::EPI_LD + gc];
-            const float uv = Cs[tk * C::EPI_LD + gc + 8];
-            const float a = gv / (1.0f + expf(-gv)) * uv;
-            split_store1(a, g.act + static_cast<std::size_t>(row0 + tk) * INTER + n0 / 2 + ul, ACT_PLANE);
+        if (MODE == 1) {
+            // rows 16j..16j+7 are gate units 8j..8j+7, rows 16j+8..16j+15 the matching up units
+            constexpr int UNITS = C::BN / 2;
+            for (int idx = tid; idx < rows * UNITS; idx += C::NTH) {
+                const int tk = idx / UNITS, ul = idx % UNITS;
+                const int gc = (ul >> 3) * 16 + (ul & 7);
+                const float gv = Cs[tk * C::EPI_LD + gc];
+                const float uv = Cs[tk * C::EPI_LD + gc + 8];
+                const float a = gv / (1.0f + expf(-gv)) * uv;
+                split_store1(a, g.act + static_cast<std::size_t>(row0 + tk) * INTER + n0 / 2 + ul, ACT_PLANE);
+            }
+        } else {
+            for (int idx = tid; idx < rows * C4; idx += C::NTH) {
+                const int tk = idx / C4, c4 = (idx % C4) * 4;
+                const std::size_t o = static_cast<std::size_t>(row0 + tk) * g.N + n0 + c4;
+                const float4 a = *reinterpret_cast<const float4*>(Cs + tk * C::EPI_LD + c4);
+                const float4 b = *reinterpret_cast<const float4*>(g.bias + n0 + c4);
+                const float4 r = *reinterpret_cast<const float4*>(g.resid + o);
+                float4 h;
+                h.x = (a.x + b.x) + r.x; h.y = (a.y + b.y) + r.y; h.z = (a.z + b.z) + r.z; h.w = (a.w + b.w) + r.w;
+                *reinterpret_cast<float4*>(g.out + o) = h;
+            }
         }
     }
 }
 
-// Tile configurations: <WN, WT, MT, NT8, BK, ST>
-using TcT8 = Tc<4, 1, 1, 1, 64, 3>;    // 64 rows x 8 tokens
-using TcT16 = Tc<4, 1, 1, 2, 64, 3>;   // 64 x 16
-using TcT32 = Tc<4, 1, 1, 4, 64, 3>;   // 64 x 32
-using TcT64 = Tc<4, 2, 1, 4, 32, 4>;   // 64 x 64
-using TcW64 = Tc<4, 2, 2, 4, 32, 3>;   // 128 x 64
+// Tile configurations: name, <WN, WT, MT, NT8, BK, ST>  (block = (WN*MT*16) weight rows x (WT*NT8*8) tokens)
+#define TC_CONFIGS(X)              \
+    X(A8, 4, 1, 1, 1, 64, 4)      /* 64 x 8            */ \
+    X(A16, 4, 1, 1, 2, 64, 3)     /* 64 x 16           */ \
+    X(A32, 4, 1, 1, 4, 64, 3)     /* 64 x 32           */ \
+    X(A64, 4, 1, 1, 8, 32, 3)     /* 64 x 64           */ \
+    X(C64, 2, 2, 2, 4, 32, 3)     /* 64 x 64           */ \
+    X(B16, 8, 1, 1, 2, 64, 3)     /* 128 x 16, 8 warps */ \
+    X(B32, 8, 1, 1, 4, 64, 3)     /* 128 x 32, 8 warps */ \
+    X(B64, 8, 1, 1, 8, 32, 3)     /* 128 x 64, 8 warps */ \
+    X(W64, 4, 2, 2, 4, 32, 3)     /* 128 x 64          */ \
+    X(W128, 4, 2, 2, 8, 32, 3)    /* 128 x 128         */
+#define TC_DECL(name, a, b, c, d, e, f) using Tc##name = Tc<a, b, c, d, e, f>;
+TC_CONFIGS(TC_DECL)
+#undef TC_DECL
 
 // ---------------------------------------------------------------------------
 // Row kernels (one block of 256 threads per 4096-wide row)
@@ -431,55 +455,68 @@ __global__ void __launch_bounds__(RT) embed_ln_kernel(const Plan* __restrict__ p
     layer_norm_row(v, w, b, XN + o, red);
 }
 
-// h = (sum_s P[s][t] + bias) + x ; hn = LN(h) ; router logits ; routing. The
-// last block to finish groups all tokens by expert and builds the tile list.
-__global__ void __launch_bounds__(RT) o_epilogue_route_kernel(
-    const float* __restrict__ P, int S, long long ps, const float* __restrict__ bias, const float* __restrict__ X,
-    const float* __restrict__ lw, const float* __restrict__ lb, const float* __restrict__ gate,
-    float* __restrict__ H, bf16* __restrict__ HN, int2* __restrict__ exp_ids, int* __restrict__ counter, int bt,
-    int* __restrict__ assign_tok, int* __restrict__ tok_rows, int4* __restrict__ tiles, int* __restrict__ num_tiles) {
+// hn = LN(h) and router logits. Grid (T, 4): block (t, q) recomputes the
+// (deterministic) layer norm of row t and produces the logits of experts
+// 4q..4q+3; block (t, 0) also writes the BF16 planes of hn. The last block to
+// finish routes every token and groups the assignments by expert.
+__global__ void __launch_bounds__(RT) ln_route_kernel(
+    const float* __restrict__ H, const float* __restrict__ lw, const float* __restrict__ lb,
+    const float* __restrict__ gate, bf16* __restrict__ HN, float* __restrict__ logits, int2* __restrict__ exp_ids,
+    int* __restrict__ counter, int bt, int* __restrict__ assign_tok, int* __restrict__ tok_rows,
+    int4* __restrict__ tiles, int* __restrict__ num_tiles) {
     __shared__ float red[RT / 32];
-    __shared__ float rl[RT / 32][NEXP];
+    __shared__ float rl[RT / 32][4];
     __shared__ int s_last;
     __shared__ int cnt[NEXP];
     __shared__ int off[NEXP + 1];
-    const int t = blockIdx.x;
+    const int t = blockIdx.x, q = blockIdx.y;
     const int T = gridDim.x;
     const std::size_t o = static_cast<std::size_t>(t) * HID;
     float4 v[RV];
 #pragma unroll
-    for (int i = 0; i < RV; ++i) {
-        const int c = (threadIdx.x + i * RT) * 4;
-        float4 a = *reinterpret_cast<const float4*>(P + o + c);
-        for (int s = 1; s < S; ++s) {
-            const float4 p = *reinterpret_cast<const float4*>(P + s * ps + o + c);
-            a.x += p.x; a.y += p.y; a.z += p.z; a.w += p.w;
-        }
-        const float4 bb = *reinterpret_cast<const float4*>(bias + c);
-        const float4 r = *reinterpret_cast<const float4*>(X + o + c);
-        a.x = (a.x + bb.x) + r.x; a.y = (a.y + bb.y) + r.y; a.z = (a.z + bb.z) + r.z; a.w = (a.w + bb.w) + r.w;
-        v[i] = a;
-        *reinterpret_cast<float4*>(H + o + c) = a;
-    }
-    layer_norm_row(v, lw, lb, HN + o, red);
-
-    // router logits (fp32): per-thread partial dots, then a warp reduce-scatter
-    // (lane pair 2e/2e+1 ends up with expert e) and a cross-warp sum.
-    float a[NEXP];
+    for (int i = 0; i < RV; ++i) v[i] = *reinterpret_cast<const float4*>(H + o + (threadIdx.x + i * RT) * 4);
+    {
+        float s = 0.f;
 #pragma unroll
-    for (int e = 0; e < NEXP; ++e) {
+        for (int i = 0; i < RV; ++i) s += (v[i].x + v[i].y) + (v[i].z + v[i].w);
+        const float mean = block_sum<RT>(s, red) / static_cast<float>(HID);
+        float qq = 0.f;
+#pragma unroll
+        for (int i = 0; i < RV; ++i) {
+            const float a = v[i].x - mean, b = v[i].y - mean, c = v[i].z - mean, d = v[i].w - mean;
+            qq += (a * a + b * b) + (c * c + d * d);
+        }
+        const float var = block_sum<RT>(qq, red) / static_cast<float>(HID);
+        const float inv = 1.0f / sqrtf(var + mc26::NORM_EPS);
+#pragma unroll
+        for (int i = 0; i < RV; ++i) {
+            const int c = (threadIdx.x + i * RT) * 4;
+            const float4 ww = *reinterpret_cast<const float4*>(lw + c);
+            const float4 bb = *reinterpret_cast<const float4*>(lb + c);
+            float4 y;
+            y.x = (v[i].x - mean) * inv * ww.x + bb.x;
+            y.y = (v[i].y - mean) * inv * ww.y + bb.y;
+            y.z = (v[i].z - mean) * inv * ww.z + bb.z;
+            y.w = (v[i].w - mean) * inv * ww.w + bb.w;
+            v[i] = y;
+            if (q == 0) split_store4(y, HN + o + c, XN_PLANE);
+        }
+    }
+    float a[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
         float s = 0.f;
 #pragma unroll
         for (int i = 0; i < RV; ++i) {
             const int c = (threadIdx.x + i * RT) * 4;
-            const float4 gw = __ldg(reinterpret_cast<const float4*>(gate + static_cast<std::size_t>(e) * HID + c));
+            const float4 gw = __ldg(reinterpret_cast<const float4*>(gate + static_cast<std::size_t>(4 * q + e) * HID + c));
             s += v[i].x * gw.x + v[i].y * gw.y + v[i].z * gw.z + v[i].w * gw.w;
         }
         a[e] = s;
     }
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
 #pragma unroll
-    for (int half = 8, bit = 16; half >= 1; half >>= 1, bit >>= 1) {
+    for (int half = 2, bit = 16; half >= 1; half >>= 1, bit >>= 1) {
         const bool up = (lane & bit) != 0;
 #pragma unroll
         for (int i = 0; i < half; ++i) {
@@ -488,42 +525,51 @@ __global__ void __launch_bounds__(RT) o_epilogue_route_kernel(
             a[i] = keep + __shfl_xor_sync(0xffffffffu, send, bit);
         }
     }
+    a[0] += __shfl_xor_sync(0xffffffffu, a[0], 4);
+    a[0] += __shfl_xor_sync(0xffffffffu, a[0], 2);
     a[0] += __shfl_xor_sync(0xffffffffu, a[0], 1);
-    if ((lane & 1) == 0) rl[w][lane >> 1] = a[0];
+    if ((lane & 7) == 0) rl[w][lane >> 3] = a[0];
     __syncthreads();
-    __shared__ float scs[NEXP];
-    if (threadIdx.x < NEXP) {
-        const int e = threadIdx.x;
+    if (threadIdx.x < 4) {
         float score = 0.f;
 #pragma unroll
-        for (int k = 0; k < RT / 32; ++k) score += rl[k][e];
-        const float rounded = floorf(fabsf(score) / mc26::ROUTER_SCORE_QUANTUM + 0.5f) * mc26::ROUTER_SCORE_QUANTUM;
-        scs[e] = score < 0.0f ? -rounded : rounded;
+        for (int k = 0; k < RT / 32; ++k) score += rl[k][threadIdx.x];
+        logits[t * NEXP + 4 * q + threadIdx.x] = score;
     }
-    __syncthreads();
     if (threadIdx.x == 0) {
-        float sc[NEXP];
-#pragma unroll
-        for (int e = 0; e < NEXP; ++e) sc[e] = scs[e];
-        int first = -1;
-        float bv = -INFINITY;
-        for (int e = 0; e < NEXP; ++e)
-            if (first < 0 || sc[e] > bv + mc26::ROUTER_TIE_EPS) { first = e; bv = sc[e]; }
-        int second = -1;
-        bv = -INFINITY;
-        for (int e = 0; e < NEXP; ++e) {
-            if (e == first) continue;
-            if (second < 0 || sc[e] > bv + mc26::ROUTER_TIE_EPS) { second = e; bv = sc[e]; }
-        }
-        exp_ids[t] = make_int2(first, second);
         __threadfence();
         const int prev = atomicAdd(counter, 1);
-        s_last = (prev == T - 1);
+        s_last = (prev == 4 * T - 1);
         if (s_last) *counter = 0;
     }
     __syncthreads();
     if (!s_last) return;
     __threadfence();
+
+    // routing (exact replica of the reference rule), one thread per token
+    for (int tt = threadIdx.x; tt < T; tt += RT) {
+        float sc[NEXP];
+#pragma unroll
+        for (int e = 0; e < NEXP; ++e) {
+            const float score = __ldcg(&logits[tt * NEXP + e]);
+            const float rounded = floorf(fabsf(score) / mc26::ROUTER_SCORE_QUANTUM + 0.5f) * mc26::ROUTER_SCORE_QUANTUM;
+            sc[e] = score < 0.0f ? -rounded : rounded;
+        }
+        int first = -1;
+        float bv = -INFINITY;
+#pragma unroll
+        for (int e = 0; e < NEXP; ++e)
+            if (first < 0 || sc[e] > bv + mc26::ROUTER_TIE_EPS) { first = e; bv = sc[e]; }
+        int second = -1;
+        bv = -INFINITY;
+#pragma unroll
+        for (int e = 0; e < NEXP; ++e) {
+            if (e == first) continue;
+            if (second < 0 || sc[e] > bv + mc26::ROUTER_TIE_EPS) { second = e; bv = sc[e]; }
+        }
+        exp_ids[tt] = make_int2(first, second);
+    }
+    __syncthreads();
 
     // grouping: warp w handles experts w and w + 8
     for (int ee = 0; ee < 2; ++ee) {
@@ -614,24 +660,26 @@ __global__ void __launch_bounds__(RT) moe_epilogue_ln_kernel(const float* __rest
 //    (bias + RoPE) and attends causally over the cached keys.
 // ---------------------------------------------------------------------------
 constexpr int AT = 256;
+constexpr int KPAD = HDIM + 1;  // padded K rows: lane-per-key reads are conflict free
 __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__ P, int S, long long ps,
                                                        const float* __restrict__ bias,
                                                        const Plan* __restrict__ plan,
                                                        const float2* __restrict__ rope, float* __restrict__ kc,
                                                        float* __restrict__ vc, int layer, bf16* __restrict__ AO) {
-    __shared__ __align__(16) float Ks[MAX_POS][HDIM];
+    __shared__ float Ks[MAX_POS][KPAD];
     __shared__ __align__(16) float Vs[MAX_POS][HDIM];
-    __shared__ float sc[AT / 32][MAX_POS];
+    __shared__ __align__(16) float qs[AT / 32][HDIM];
     const SeqDesc sd = plan->seq[blockIdx.x];
     const int g = blockIdx.y;
     const std::size_t base = (static_cast<std::size_t>(sd.slot) * NLAYER + layer) * MAX_POS * KVDIM + g * HDIM;
     // cached positions
     for (int idx = threadIdx.x; idx < sd.pos_begin * 32; idx += AT) {
         const int pp = idx >> 5, c = (idx & 31) * 4;
-        *reinterpret_cast<float4*>(&Ks[pp][c]) = *reinterpret_cast<const float4*>(kc + base + pp * KVDIM + c);
+        const float4 k4 = *reinterpret_cast<const float4*>(kc + base + pp * KVDIM + c);
+        Ks[pp][c] = k4.x; Ks[pp][c + 1] = k4.y; Ks[pp][c + 2] = k4.z; Ks[pp][c + 3] = k4.w;
         *reinterpret_cast<float4*>(&Vs[pp][c]) = *reinterpret_cast<const float4*>(vc + base + pp * KVDIM + c);
     }
-    // new positions: K pairs (j, j+64) and V
+    // new positions: K pairs (j, j+64) with RoPE, and V
     auto colsum = [&](int t, int col) {
         const float* p = P + static_cast<std::size_t>(t) * QKVDIM + col;
         float v = p[0];
@@ -667,7 +715,6 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
         const int pos = sd.pos_begin + qi;
         const int nk = pos + 1;
         // q for dims lane*4 .. lane*4+3 (bias + RoPE; partner dims live in lane ^ 16)
-        float q[4];
         {
             const float* p = P + static_cast<std::size_t>(t) * QKVDIM + h * HDIM + lane * 4;
             float4 a = *reinterpret_cast<const float4*>(p);
@@ -677,35 +724,41 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
             }
             const float4 bb = *reinterpret_cast<const float4*>(bias + h * HDIM + lane * 4);
             const float x[4] = {a.x + bb.x, a.y + bb.y, a.z + bb.z, a.w + bb.w};
+            float qv[4];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const float partner = __shfl_xor_sync(0xffffffffu, x[k], 16);
                 const int j = (lane & 15) * 4 + k;
                 const float2 cs = rope[pos * 64 + j];
-                q[k] = lane < 16 ? x[k] * cs.x - partner * cs.y : x[k] * cs.x + partner * cs.y;
+                qv[k] = lane < 16 ? x[k] * cs.x - partner * cs.y : x[k] * cs.x + partner * cs.y;
             }
-        }
-        for (int j = 0; j < nk; ++j) {
-            const float4 k4 = *reinterpret_cast<const float4*>(&Ks[j][lane * 4]);
-            float d = q[0] * k4.x + q[1] * k4.y + q[2] * k4.z + q[3] * k4.w;
-            d = warp_sum(d);
-            if (lane == 0) sc[w][j] = d / scale;
+            *reinterpret_cast<float4*>(&qs[w][lane * 4]) = make_float4(qv[0], qv[1], qv[2], qv[3]);
         }
         __syncwarp();
-        float m = -INFINITY;
-        for (int j = lane; j < nk; j += 32) m = fmaxf(m, sc[w][j]);
-        m = warp_max(m);
-        float den = 0.f;
-        for (int j = lane; j < nk; j += 32) {
-            const float pj = expf(sc[w][j] - m);
-            sc[w][j] = pj;
-            den += pj;
+        // scores: lane j handles keys j and j + 32
+        float sc0 = -INFINITY, sc1 = -INFINITY;
+        {
+            const int j0 = lane, j1 = lane + 32;
+            const int r0 = min(j0, nk - 1), r1 = min(j1, nk - 1);
+            float a0 = 0.f, a1 = 0.f, b0 = 0.f, b1 = 0.f;
+#pragma unroll 8
+            for (int d = 0; d < HDIM; d += 2) {
+                const float q0 = qs[w][d], q1 = qs[w][d + 1];
+                a0 += q0 * Ks[r0][d];
+                a1 += q1 * Ks[r0][d + 1];
+                b0 += q0 * Ks[r1][d];
+                b1 += q1 * Ks[r1][d + 1];
+            }
+            if (j0 < nk) sc0 = (a0 + a1) / scale;
+            if (j1 < nk) sc1 = (b0 + b1) / scale;
         }
-        den = warp_sum(den);
-        __syncwarp();
+        const float m = warp_max(fmaxf(sc0, sc1));
+        const float p0 = lane < nk ? expf(sc0 - m) : 0.f;
+        const float p1 = lane + 32 < nk ? expf(sc1 - m) : 0.f;
+        const float den = warp_sum(p0 + p1);
         float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
         for (int j = 0; j < nk; ++j) {
-            const float pj = sc[w][j] / den;
+            const float pj = __shfl_sync(0xffffffffu, j < 32 ? p0 : p1, j & 31) / den;
             const float4 v = *reinterpret_cast<const float4*>(&Vs[j][lane * 4]);
             o.x += pj * v.x; o.y += pj * v.y; o.z += pj * v.z; o.w += pj * v.w;
         }
@@ -769,36 +822,32 @@ template <class C>
 void set_tc_attr() {
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 0, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+    CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
 }
 void set_all_tc_attrs() {
-    set_tc_attr<TcT8>();
-    set_tc_attr<TcT16>();
-    set_tc_attr<TcT32>();
-    set_tc_attr<TcT64>();
-    set_tc_attr<TcW64>();
+#define TC_ATTR(name, a, b, c, d, e, f) set_tc_attr<Tc##name>();
+    TC_CONFIGS(TC_ATTR)
+#undef TC_ATTR
 }
 
-enum class Cfg { T8, T16, T32, T64, W64 };
+enum class Cfg : int {
+#define TC_ENUM(name, a, b, c, d, e, f) name,
+    TC_CONFIGS(TC_ENUM)
+#undef TC_ENUM
+    COUNT
+};
 
 struct CfgInfo { int bn, bt, bk; };
 CfgInfo cfg_info(Cfg c) {
     switch (c) {
-    case Cfg::T8: return {TcT8::BN, TcT8::BT, TcT8::BK};
-    case Cfg::T16: return {TcT16::BN, TcT16::BT, TcT16::BK};
-    case Cfg::T32: return {TcT32::BN, TcT32::BT, TcT32::BK};
-    case Cfg::T64: return {TcT64::BN, TcT64::BT, TcT64::BK};
-    default: return {TcW64::BN, TcW64::BT, TcW64::BK};
+#define TC_INFO(name, a, b, cc, d, e, f) case Cfg::name: return {Tc##name::BN, Tc##name::BT, Tc##name::BK};
+        TC_CONFIGS(TC_INFO)
+#undef TC_INFO
+    default: return {64, 8, 64};
     }
-}
-
-Cfg pick_cfg(int rows_per_group, int N) {
-    if (rows_per_group <= 8) return Cfg::T8;
-    if (rows_per_group <= 16) return Cfg::T16;
-    if (rows_per_group <= 32) return Cfg::T32;
-    if (rows_per_group <= 96 || (N % 128) != 0) return Cfg::T64;
-    return Cfg::W64;
 }
 
 template <class C>
@@ -806,21 +855,44 @@ void launch_tc(int mode, int terms, const TcArgs& a, int grid_y, int splits, cud
     dim3 grid(a.N / C::BN, grid_y, splits);
     if (terms == 1) {
         if (mode == 0) tc_gemm_kernel<C, 0, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
-        else tc_gemm_kernel<C, 1, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
+        else if (mode == 1) tc_gemm_kernel<C, 1, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
+        else tc_gemm_kernel<C, 2, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
     } else {
         if (mode == 0) tc_gemm_kernel<C, 0, 2><<<grid, C::NTH, C::SMEM, st>>>(a);
-        else tc_gemm_kernel<C, 1, 2><<<grid, C::NTH, C::SMEM, st>>>(a);
+        else if (mode == 1) tc_gemm_kernel<C, 1, 2><<<grid, C::NTH, C::SMEM, st>>>(a);
+        else tc_gemm_kernel<C, 2, 2><<<grid, C::NTH, C::SMEM, st>>>(a);
     }
 }
 
 void dispatch_tc(Cfg c, int mode, int terms, const TcArgs& a, int grid_y, int splits, cudaStream_t st) {
     switch (c) {
-    case Cfg::T8: launch_tc<TcT8>(mode, terms, a, grid_y, splits, st); break;
-    case Cfg::T16: launch_tc<TcT16>(mode, terms, a, grid_y, splits, st); break;
-    case Cfg::T32: launch_tc<TcT32>(mode, terms, a, grid_y, splits, st); break;
-    case Cfg::T64: launch_tc<TcT64>(mode, terms, a, grid_y, splits, st); break;
-    default: launch_tc<TcW64>(mode, terms, a, grid_y, splits, st); break;
+#define TC_DISP(name, a1, b, cc, d, e, f) case Cfg::name: launch_tc<Tc##name>(mode, terms, a, grid_y, splits, st); break;
+        TC_CONFIGS(TC_DISP)
+#undef TC_DISP
+    default: throw std::runtime_error("bad gemm config");
     }
+}
+
+// GEMM selection table, measured with prof/bench: for GEMM kind w (0 QKV, 1 O,
+// 2 W13, 3 W2, 4 LM) and row bucket b, the tile config and split-K factor.
+// Buckets are upper bounds on M (dense) or on the iteration token count T (grouped).
+constexpr int NBUCKET = 17;
+constexpr int BUCKET_MAX[NBUCKET] = {1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024};
+struct Choice { Cfg cfg; int splits; };
+// BEGIN GEMM_TABLE
+constexpr Choice GEMM_TABLE[5][NBUCKET] = {
+    {{Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A16, 2}, {Cfg::B16, 2}, {Cfg::A32, 8}, {Cfg::A32, 8}, {Cfg::C64, 8}, {Cfg::C64, 8}, {Cfg::B32, 1}, {Cfg::C64, 8}, {Cfg::C64, 8}, {Cfg::C64, 8}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 2}},
+    {{Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::B32, 2}, {Cfg::B16, 1}, {Cfg::C64, 2}, {Cfg::B32, 1}, {Cfg::C64, 4}, {Cfg::C64, 1}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 1}, {Cfg::C64, 2}, {Cfg::C64, 1}},
+    {{Cfg::A8, 2}, {Cfg::A8, 2}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 2}, {Cfg::A8, 2}, {Cfg::A8, 2}, {Cfg::A16, 2}, {Cfg::A16, 2}, {Cfg::A16, 2}, {Cfg::A16, 2}, {Cfg::B32, 2}, {Cfg::B32, 2}, {Cfg::B32, 1}, {Cfg::C64, 4}, {Cfg::C64, 1}, {Cfg::C64, 1}},
+    {{Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A8, 1}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::B32, 1}, {Cfg::B32, 1}, {Cfg::B32, 1}, {Cfg::C64, 1}, {Cfg::C64, 1}, {Cfg::C64, 1}},
+    {{Cfg::A8, 2}, {Cfg::A8, 4}, {Cfg::A8, 4}, {Cfg::A8, 4}, {Cfg::A16, 4}, {Cfg::A16, 4}, {Cfg::A32, 2}, {Cfg::A32, 2}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::C64, 2}}
+};
+// END GEMM_TABLE
+
+int bucket_of(int m) {
+    for (int b = 0; b < NBUCKET; ++b)
+        if (m <= BUCKET_MAX[b]) return b;
+    return NBUCKET - 1;
 }
 
 int g_one_term_mask = 0;  // bit i: GEMM i uses only the high BF16 term (0 QKV, 1 O, 2 W13, 3 W2, 4 LM)
@@ -856,7 +928,7 @@ GpuModel::~GpuModel() {
     cudaFree(xn_); cudaFree(hn_); cudaFree(ao_); cudaFree(act_);
     cudaFree(tickets_); cudaFree(group_ctr_);
     cudaFree(part_); cudaFree(logits_);
-    cudaFree(exp_ids_); cudaFree(tok_rows_); cudaFree(assign_tok_); cudaFree(tiles_); cudaFree(num_tiles_);
+    cudaFree(exp_ids_); cudaFree(rlogits_); cudaFree(tok_rows_); cudaFree(assign_tok_); cudaFree(tiles_); cudaFree(num_tiles_);
     cudaEventDestroy(done_);
     cudaStreamDestroy(stream_);
 }
@@ -936,6 +1008,7 @@ void GpuModel::allocate() {
     CK(cudaMalloc(&part_, part_cap_ * 4));
     CK(cudaMalloc(&logits_, static_cast<std::size_t>(R_MAX) * VOCAB * 4));
     CK(cudaMalloc(&exp_ids_, T * sizeof(int2)));
+    CK(cudaMalloc(&rlogits_, T * NEXP * sizeof(float)));
     CK(cudaMalloc(&tok_rows_, T * sizeof(int2)));
     CK(cudaMalloc(&assign_tok_, 2 * T * sizeof(int)));
     CK(cudaMalloc(&tiles_, (2 * T + NEXP) * sizeof(int4)));
@@ -944,18 +1017,16 @@ void GpuModel::allocate() {
 
 void GpuModel::gemm(int which, int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W,
                     long long w_stride_e, int N, int K, const int4* tiles, const int* num_tiles, int rows_per_group,
-                    int rows_total, int& splits) {
-    const Cfg cfg = pick_cfg(rows_per_group, N);
+                    int rows_total, int& splits, const float* bias, const float* resid, float* out) {
+    (void)rows_per_group;
+    // grouped GEMMs are indexed by the iteration token count T = rows_total / 2
+    const Choice ch = GEMM_TABLE[which][bucket_of(tiles ? rows_total / 2 : M)];
+    const Cfg cfg = ch.cfg;
     const CfgInfo ci = cfg_info(cfg);
     const int grid_y = tiles ? (rows_total + ci.bt - 1) / ci.bt + NEXP : (M + ci.bt - 1) / ci.bt;
-    // expected number of active row tiles (grouped: about one per active expert)
-    const int active_y = tiles ? std::max(1, std::min(NEXP, rows_total)) : grid_y;
-    const int base = (N / ci.bn) * active_y;
-    int s = 1;
-    while (base * s < 2 * num_sms_ && (K % (2 * s * ci.bk)) == 0 && K / (2 * s) >= 256 &&
-           static_cast<std::size_t>(2 * s) * rows_total * N <= part_cap_)
-        s *= 2;
-    if (mode == 1 && (N / ci.bn) * grid_y > TICKETS) s = 1;
+    int s = ch.splits;
+    while (s > 1 && ((K / 64) % s != 0 || static_cast<std::size_t>(s) * rows_total * N > part_cap_)) s >>= 1;
+    if (mode != 0 && (N / ci.bn) * grid_y > TICKETS) s = 1;
     splits = s;
     TcArgs a;
     a.X = X; a.lda = lda; a.a_rows = a_rows; a.M = M;
@@ -964,6 +1035,7 @@ void GpuModel::gemm(int which, int mode, const bf16* X, int lda, const int* a_ro
     a.P = part_; a.p_stride = static_cast<long long>(rows_total) * N;
     a.tiles = tiles; a.num_tiles = num_tiles;
     a.act = act_; a.tickets = tickets_;
+    a.bias = bias; a.resid = resid; a.out = out;
     dispatch_tc(cfg, mode, ((g_one_term_mask >> which) & 1) ? 1 : 2, a, grid_y, s, stream_);
 }
 
@@ -973,18 +1045,18 @@ void GpuModel::launch() {
     CK(cudaMemcpyAsync(d_plan_, h_plan_, sizeof(Plan), cudaMemcpyHostToDevice, stream_));
     embed_ln_kernel<<<T, RT, 0, stream_>>>(d_plan_, embed_, layers_[0].ln1_w, layers_[0].ln1_b, x_, xn_);
     const int moe_rows = (2 * T + NEXP - 1) / NEXP;
-    const CfgInfo moe_ci = cfg_info(pick_cfg(moe_rows, 2 * INTER));
+    const CfgInfo moe_ci = cfg_info(GEMM_TABLE[2][bucket_of(T)].cfg);
+    if (cfg_info(GEMM_TABLE[3][bucket_of(T)].cfg).bt != moe_ci.bt) throw std::runtime_error("expert GEMM tile mismatch");
     for (int l = 0; l < NLAYER; ++l) {
         const LayerPtrs& L = layers_[l];
         int s = 1;
         gemm(0, 0, xn_, HID, nullptr, T, L.wqkv, 0, QKVDIM, HID, nullptr, nullptr, T, T, s);
         attention_kernel<<<dim3(R, NKV), AT, 0, stream_>>>(part_, s, static_cast<long long>(T) * QKVDIM, L.bqkv,
                                                           d_plan_, rope_, kcache_, vcache_, l, ao_);
-        gemm(1, 0, ao_, QDIM, nullptr, T, L.wo, 0, HID, QDIM, nullptr, nullptr, T, T, s);
-        o_epilogue_route_kernel<<<T, RT, 0, stream_>>>(part_, s, static_cast<long long>(T) * HID, L.bo, x_, L.ln2_w,
-                                                        L.ln2_b, L.gate, h_, hn_, exp_ids_, group_ctr_, moe_ci.bt,
-                                                        assign_tok_, reinterpret_cast<int*>(tok_rows_), tiles_,
-                                                        num_tiles_);
+        gemm(1, 2, ao_, QDIM, nullptr, T, L.wo, 0, HID, QDIM, nullptr, nullptr, T, T, s, L.bo, x_, h_);
+        ln_route_kernel<<<dim3(T, 4), RT, 0, stream_>>>(h_, L.ln2_w, L.ln2_b, L.gate, hn_, rlogits_, exp_ids_,
+                                                         group_ctr_, moe_ci.bt, assign_tok_,
+                                                         reinterpret_cast<int*>(tok_rows_), tiles_, num_tiles_);
         gemm(2, 1, hn_, HID, assign_tok_, 2 * T, L.w13, static_cast<long long>(HID) * 2 * INTER, 2 * INTER, HID,
              tiles_, num_tiles_, moe_rows, 2 * T, s);
         gemm(3, 0, act_, INTER, nullptr, 2 * T, L.w2, static_cast<long long>(INTER) * HID, HID, INTER, tiles_,

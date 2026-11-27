@@ -90,10 +90,11 @@ public:
 
 private:
     void allocate();
-    // mode 0: write split-K partials to part_; mode 1: W13 -> silu(gate)*up into act planes
+    // mode 0: write split-K partials to part_; mode 1: W13 -> silu(gate)*up into act planes;
+    // mode 2: out = (C + bias) + resid
     void gemm(int which, int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W, long long w_stride_e,
               int N, int K, const int4* tiles, const int* num_tiles, int rows_per_group, int rows_total,
-              int& splits);
+              int& splits, const float* bias = nullptr, const float* resid = nullptr, float* out = nullptr);
 
     int device_;
     int kv_slots_;
@@ -132,6 +133,7 @@ private:
     float* part_ = nullptr; std::size_t part_cap_ = 0;
     float* logits_ = nullptr;
     int2* exp_ids_ = nullptr;
+    float* rlogits_ = nullptr;
     int2* tok_rows_ = nullptr;
     int* assign_tok_ = nullptr;
     int4* tiles_ = nullptr;
