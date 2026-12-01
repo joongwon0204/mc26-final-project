@@ -1328,7 +1328,8 @@ int bucket_of(int m) {
     return NBUCKET - 1;
 }
 
-int g_copy_blocks = 8;  // blocks per logits row of the host copy
+int g_copy_blocks = 8;  // blocks per logits row of the host copy (kernel path)
+bool g_copy_dma = true;  // MC_COPY_DMA: copy logits rows with the copy engine instead of a kernel
 bool g_use_cw = true;  // MC_CW=0 maps every compressed config to its BF16 counterpart (A/B testing)
 Cfg plain_cfg(Cfg c) {
     switch (c) {
@@ -1354,13 +1355,17 @@ GpuModel::GpuModel(int device, int kv_slots) : device_(device), kv_slots_(kv_slo
     if (const char* v = std::getenv("MC_T1")) g_one_term_mask = std::atoi(v);
     if (const char* v = std::getenv("MC_CW")) g_use_cw = std::atoi(v) != 0;
     if (const char* v = std::getenv("MC_COPYB")) g_copy_blocks = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("MC_COPY_DMA")) g_copy_dma = std::atoi(v) != 0;
     CK(cudaSetDevice(device_));
     CK(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
-    {   // the forward pass gets the highest priority; the logits copy the lowest
+    {   // The logits copy must not be starved: the iteration after next waits for
+        // it before reusing its buffer. MC_COPY_PRIO: 1 copy stream higher, 0 equal.
         int lo = 0, hi = 0;
         CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
-        CK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, hi));
-        CK(cudaStreamCreateWithPriority(&copy_stream_, cudaStreamNonBlocking, lo));
+        const char* v = std::getenv("MC_COPY_PRIO");
+        const bool copy_high = !v || std::atoi(v) != 0;
+        CK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, copy_high ? lo : 0));
+        CK(cudaStreamCreateWithPriority(&copy_stream_, cudaStreamNonBlocking, copy_high ? hi : 0));
     }
     CK(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming));
     for (auto& e : ev_copied_) {
@@ -1582,8 +1587,15 @@ int GpuModel::launch() {
     float* lg = logits_ + static_cast<std::size_t>(buf) * R_MAX * VOCAB;
     CK(cudaEventRecord(done_, stream_));
     CK(cudaStreamWaitEvent(copy_stream_, done_, 0));
-    logits_copy_kernel<<<dim3(g_copy_blocks, R), 256, 0, copy_stream_>>>(lg, d_outptr_ + buf * R_MAX);
-    CK(cudaGetLastError());
+    if (g_copy_dma) {
+        // copy engine: no SM work, so the copy cannot stall the next iteration's kernels
+        for (int r = 0; r < R; ++r)
+            CK(cudaMemcpyAsync(h_plan_->out_ptr[r], lg + static_cast<std::size_t>(r) * VOCAB, VOCAB * sizeof(float),
+                               cudaMemcpyDeviceToHost, copy_stream_));
+    } else {
+        logits_copy_kernel<<<dim3(g_copy_blocks, R), 256, 0, copy_stream_>>>(lg, d_outptr_ + buf * R_MAX);
+        CK(cudaGetLastError());
+    }
     CK(cudaEventRecord(ev_copied_[buf], copy_stream_));
     return buf;
 }
