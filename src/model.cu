@@ -46,7 +46,7 @@ enum Tag { TAG_REQ = 11, TAG_CLOSE = 12, TAG_RESULT = 13, TAG_DONE = 14, TAG_STA
 // estimate when a GPU's current iteration ends (dispatch tie-break).
 static double predict_iter_ms(int T, int R) {
     const double E = 16.0 * (1.0 - std::pow(14.0 / 16.0, T));
-    return 3.29 + 0.311 * E + 0.078 * T + 0.0267 * R;
+    return 2.93 + 0.242 * E + 0.083 * T + 0.0267 * R;
 }
 
 static int env_int(const char* name, int def) {

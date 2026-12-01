@@ -27,6 +27,6 @@ salloc --partition="$PARTITION" --nodes="$NODES" --ntasks-per-node="$RANKS_PER_N
   mpirun --bind-to none --mca pml ucx --mca osc ucx --mca btl self \
     --mca oob_tcp_if_exclude lo,docker0 \
     -x UCX_TLS -x UCX_NET_DEVICES -x UCX_MEMTYPE_CACHE \
-    -x MC_STATS -x MC_SLOTS -x MC_T1 -x MC_PREFIX -x MC_HP_RESERVE -x MC_GRAPHS -x MC_CW \
+    -x MC_STATS -x MC_SLOTS -x MC_T1 -x MC_PREFIX -x MC_HP_RESERVE -x MC_GRAPHS -x MC_CW -x MC_COPYB \
     --np "$((NODES * RANKS_PER_NODE))" --map-by "ppr:${RANKS_PER_NODE}:node" \
     ./main "$@"

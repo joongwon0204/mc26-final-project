@@ -111,7 +111,7 @@ private:
     void enqueue_forward(int buf, int T, int R, int n_items);
     // mode 0: write split-K partials to part_; mode 1: W13 -> silu(gate)*up into act planes;
     // mode 2: out = (C + bias) + resid
-    struct CwRef { const unsigned char* data; const unsigned* desc; long long chunks_per_e; };
+    struct CwRef { const unsigned char* data; const unsigned* desc; long long chunks_per_e; bool ok; };
     void gemm(int which, int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W, long long w_stride_e,
               CwRef cw, int N, int K, const int4* tiles, const int* num_tiles, int rows_total,
               int& splits, const float* bias = nullptr, const float* resid = nullptr, float* out = nullptr,
@@ -139,6 +139,8 @@ private:
     bf16* lm_w_ = nullptr;   // [VOCAB][HID] (tiled)
     unsigned char* lm_c_ = nullptr; unsigned* lm_d_ = nullptr;  // compressed copy
     void* cw_arena_ = nullptr;
+    // whether a matrix (layer, GEMM kind 0..3; [NLAYER][0] = LM head) has few enough escapes to stream compressed
+    bool cw_ok_[NLAYER + 1][4] = {};
     unsigned* cw_exc_ = nullptr;  // exception table of all compressed matrices
     float* lm_b_ = nullptr;
     LayerPtrs layers_[NLAYER];
