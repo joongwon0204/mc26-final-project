@@ -157,11 +157,11 @@ private:
     int* h_next_ = nullptr;   // mapped
     float* x_ = nullptr;      // residual stream entering a layer
     float* h_ = nullptr;      // residual stream after attention
-    // GEMM inputs as three BF16 planes (plane stride = rows * width)
-    bf16* xn_ = nullptr;      // input layer norm output       [3][T_MAX][HID]
-    bf16* hn_ = nullptr;      // post-attention norm output    [3][T_MAX][HID]
-    bf16* ao_ = nullptr;      // attention output              [3][T_MAX][QDIM]
-    bf16* act_ = nullptr;     // expert activations            [3][2*T_MAX][INTER]
+    // GEMM inputs as TERMS (= 2) BF16 planes, hi and lo (plane stride = rows * width)
+    bf16* xn_ = nullptr;      // input layer norm output       [2][T_MAX][HID]
+    bf16* hn_ = nullptr;      // post-attention norm output    [2][T_MAX][HID]
+    bf16* ao_ = nullptr;      // attention output              [2][T_MAX][QDIM]
+    bf16* act_ = nullptr;     // expert activations            [2][2*T_MAX][INTER]
     int* tickets_ = nullptr;  // split-K fixup counters
     int* group_ctr_ = nullptr;
     float* part_ = nullptr; std::size_t part_cap_ = 0;

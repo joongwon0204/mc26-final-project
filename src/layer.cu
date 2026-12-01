@@ -89,7 +89,8 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
     return r;
 }
 
-// x = hi + mid + lo, each a BF16 value; all subtractions are exact in FP32.
+// x = hi + mid + lo, each a BF16 value; all subtractions are exact in FP32
+// (only the first TERMS planes are stored).
 __device__ __forceinline__ void split3(float x, bf16& h, bf16& m, bf16& l) {
     h = __float2bfloat16_rn(x);
     const float r1 = x - __bfloat162float(h);
@@ -1155,6 +1156,17 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
     }
 }
 
+// Copies KV positions [0, npos) of every layer from slot src to slot dst
+// (block (layer, 0) the K cache, block (layer, 1) the V cache).
+__global__ void __launch_bounds__(256) copy_kv_kernel(float* __restrict__ kc, float* __restrict__ vc, int src, int dst,
+                                                      int npos) {
+    float* c = blockIdx.y == 0 ? kc : vc;
+    const std::size_t lay = static_cast<std::size_t>(blockIdx.x) * MAX_POS * KVDIM;
+    const float4* s = reinterpret_cast<const float4*>(c + static_cast<std::size_t>(src) * NLAYER * MAX_POS * KVDIM + lay);
+    float4* d = reinterpret_cast<float4*>(c + static_cast<std::size_t>(dst) * NLAYER * MAX_POS * KVDIM + lay);
+    for (int i = threadIdx.x; i < npos * (KVDIM / 4); i += 256) d[i] = s[i];
+}
+
 // logits = sum_s P + bias -> device copy + mapped host destination
 __global__ void __launch_bounds__(256) lm_epilogue_kernel(const float* __restrict__ P, int S, long long ps,
                                                           const float* __restrict__ bias,
@@ -1590,6 +1602,8 @@ void GpuModel::precapture(int rmax) {
             CK(cudaStreamEndCapture(stream_, &gph));
             CK(cudaGraphInstantiate(&ge, gph, 0));
             CK(cudaGraphDestroy(gph));
+            // upload now: the first launch would otherwise pay ~200 us for it
+            CK(cudaGraphUpload(ge, stream_));
         }
 }
 
@@ -1649,12 +1663,9 @@ void GpuModel::enqueue_forward(int buf, int T, int R, int n_items) {
 }
 
 void GpuModel::copy_kv(int src, int dst, int npos) {
-    const std::size_t slot_elems = static_cast<std::size_t>(NLAYER) * MAX_POS * KVDIM;
-    const std::size_t pitch = static_cast<std::size_t>(MAX_POS) * KVDIM * sizeof(float);
-    const std::size_t width = static_cast<std::size_t>(npos) * KVDIM * sizeof(float);
-    for (float* cache : {kcache_, vcache_})
-        CK(cudaMemcpy2DAsync(cache + dst * slot_elems, pitch, cache + src * slot_elems, pitch, width, NLAYER,
-                             cudaMemcpyDeviceToDevice, stream_));
+    // one kernel for both caches (a 2D memcpy per cache costs up to ~100 us of host time)
+    copy_kv_kernel<<<dim3(NLAYER, 2), 256, 0, stream_>>>(kcache_, vcache_, src, dst, npos);
+    CK(cudaGetLastError());
 }
 
 const int* GpuModel::wait() {
