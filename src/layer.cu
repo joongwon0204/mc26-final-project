@@ -510,7 +510,16 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
     X(A8c2, 4, 1, 1, 1, 64, 2, true)     /* 64 x 8            */ \
     X(A16c, 4, 1, 1, 2, 64, 3, true)     /* 64 x 16           */ \
     X(A16c2, 4, 1, 1, 2, 64, 2, true)    /* 64 x 16           */ \
-    X(B8c2, 8, 1, 1, 1, 64, 2, true)     /* 128 x 8, 8 warps  */
+    X(B8c2, 8, 1, 1, 1, 64, 2, true)     /* 128 x 8, 8 warps  */ \
+    X(A32k, 4, 1, 1, 4, 32, 3, false)    /* 64 x 32           */ \
+    X(A48k, 4, 1, 1, 6, 32, 3, false)    /* 64 x 48           */ \
+    X(A64s2, 4, 1, 1, 8, 32, 2, false)   /* 64 x 64           */ \
+    X(C64s2, 2, 2, 2, 4, 32, 2, false)   /* 64 x 64           */ \
+    X(A32c2, 4, 1, 1, 4, 64, 2, true)    /* 64 x 32           */ \
+    X(A48c2, 4, 1, 1, 6, 64, 2, true)    /* 64 x 48           */ \
+    X(A64c2, 4, 1, 1, 8, 64, 2, true)    /* 64 x 64           */ \
+    X(B32c2, 8, 1, 1, 4, 64, 2, true)    /* 128 x 32, 8 warps */ \
+    X(B64c2, 8, 1, 1, 8, 64, 2, true)    /* 128 x 64, 8 warps */
 #define TC_DECL(name, a, b, c, d, e, f, g) using Tc##name = Tc<a, b, c, d, e, f, g>;
 TC_CONFIGS(TC_DECL)
 #undef TC_DECL
@@ -1008,11 +1017,11 @@ constexpr int BUCKET_MAX[NBUCKET] = {1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128
 struct Choice { Cfg cfg; int splits; };
 // BEGIN GEMM_TABLE
 constexpr Choice GEMM_TABLE[5][NBUCKET] = {
-    {{Cfg::A8c2, 16}, {Cfg::A8c2, 8}, {Cfg::A8c2, 8}, {Cfg::A8c2, 8}, {Cfg::A16c2, 4}, {Cfg::A16c2, 4}, {Cfg::A64, 8}, {Cfg::A64, 16}, {Cfg::A64, 8}, {Cfg::C64, 8}, {Cfg::B32, 1}, {Cfg::C64, 16}, {Cfg::C64, 16}, {Cfg::C64, 8}, {Cfg::A64, 4}, {Cfg::A64, 4}, {Cfg::A64, 2}},
-    {{Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::B32, 2}, {Cfg::B16, 1}, {Cfg::C64, 2}, {Cfg::A64, 2}, {Cfg::A64, 4}, {Cfg::C64, 4}, {Cfg::C64, 2}, {Cfg::C64, 2}, {Cfg::A64, 2}, {Cfg::A64, 2}, {Cfg::A64, 1}},
-    {{Cfg::A8c2, 8}, {Cfg::A8c2, 8}, {Cfg::A8c2, 4}, {Cfg::A8c2, 2}, {Cfg::A8c2, 2}, {Cfg::A8c2, 2}, {Cfg::A8c2, 2}, {Cfg::A8c, 1}, {Cfg::A8c2, 1}, {Cfg::A16c2, 4}, {Cfg::A16c2, 4}, {Cfg::A16c2, 8}, {Cfg::A64, 4}, {Cfg::A64, 4}, {Cfg::A64, 4}, {Cfg::A64, 2}, {Cfg::A64, 2}},
-    {{Cfg::A8c, 1}, {Cfg::A8c2, 1}, {Cfg::B8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::B8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A16c2, 1}, {Cfg::A16c2, 1}, {Cfg::A16c2, 1}, {Cfg::A64, 1}, {Cfg::A64, 1}, {Cfg::A64, 1}, {Cfg::A64, 1}, {Cfg::A64, 1}},
-    {{Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A16c2, 4}, {Cfg::A16c, 2}, {Cfg::A64, 4}, {Cfg::A64, 2}, {Cfg::A64, 2}, {Cfg::A64, 2}, {Cfg::A64, 1}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}}
+    {{Cfg::A8c2, 16}, {Cfg::A8c2, 8}, {Cfg::A8c2, 8}, {Cfg::A8c2, 8}, {Cfg::A16c2, 4}, {Cfg::A16c2, 4}, {Cfg::A32k, 4}, {Cfg::B32c2, 16}, {Cfg::A64s2, 8}, {Cfg::B32c2, 8}, {Cfg::A48k, 8}, {Cfg::C64s2, 16}, {Cfg::A64s2, 16}, {Cfg::C64s2, 16}, {Cfg::A64s2, 8}, {Cfg::A64s2, 8}, {Cfg::C64s2, 8}},
+    {{Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::A32k, 2}, {Cfg::A32k, 2}, {Cfg::A48k, 2}, {Cfg::C64s2, 2}, {Cfg::A48k, 1}, {Cfg::C64s2, 1}, {Cfg::C64, 2}, {Cfg::A64, 2}, {Cfg::A64s2, 1}, {Cfg::A64s2, 2}, {Cfg::A64, 1}},
+    {{Cfg::A8c2, 8}, {Cfg::A8c2, 8}, {Cfg::A8c2, 4}, {Cfg::A8c2, 2}, {Cfg::A8c2, 2}, {Cfg::A8c2, 2}, {Cfg::A8c2, 2}, {Cfg::B8c2, 2}, {Cfg::A8c2, 1}, {Cfg::A16c, 1}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::B32c2, 8}, {Cfg::A64s2, 4}, {Cfg::A64s2, 4}, {Cfg::A64s2, 4}, {Cfg::C64s2, 2}},
+    {{Cfg::A8c, 1}, {Cfg::A8c2, 1}, {Cfg::B8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::B8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A16c2, 1}, {Cfg::A32c2, 1}, {Cfg::A32c2, 1}, {Cfg::B32c2, 1}, {Cfg::A64s2, 1}, {Cfg::A64s2, 1}, {Cfg::A64s2, 1}, {Cfg::A64s2, 1}},
+    {{Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 2}, {Cfg::A48k, 4}, {Cfg::A64, 4}, {Cfg::A48k, 2}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}}
 };
 // END GEMM_TABLE
 
