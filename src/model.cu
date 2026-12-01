@@ -46,7 +46,7 @@ enum Tag { TAG_REQ = 11, TAG_CLOSE = 12, TAG_RESULT = 13, TAG_DONE = 14, TAG_STA
 // estimate when a GPU's current iteration ends (dispatch tie-break).
 static double predict_iter_ms(int T, int R) {
     const double E = 16.0 * (1.0 - std::pow(14.0 / 16.0, T));
-    return 2.93 + 0.242 * E + 0.083 * T + 0.0267 * R;
+    return 2.64 + 0.240 * E + 0.0845 * T + 0.031 * R;
 }
 
 static int env_int(const char* name, int def) {
@@ -153,7 +153,8 @@ public:
 
     std::atomic<int> load{0};
     std::atomic<double> est_end{0.0};  // estimated end of the running iteration (local clock, s)
-    std::function<void(int, double)> on_iteration;  // (gpu, remaining seconds), may be empty
+    std::atomic<long> iters{0};        // iterations launched
+    std::function<void(int, double, long)> on_iteration;  // (gpu, remaining seconds, iterations), may be empty
 
 private:
     struct Act {
@@ -278,7 +279,8 @@ private:
                     buf = m_->launch();
                     const double rem = predict_iter_ms(t, r) * 1e-3;
                     est_end.store(t0 + rem);
-                    if (on_iteration) on_iteration(global_, rem);
+                    const long it = iters.fetch_add(1) + 1;
+                    if (on_iteration) on_iteration(global_, rem, it);
                 }
                 // Requests finished by the previous iteration: their last logits
                 // row is copied to the host while the new iteration runs.
@@ -357,11 +359,30 @@ struct ReqRec {
 };
 static std::vector<ReqRec>* g_req_recs = nullptr;  // rank 0 only, indexed by request id
 
+// Rank 0's view of the requests each GPU still owes (for the dispatcher).
+struct Tracker {
+    struct Out { std::size_t id; int prio; int len; long it0; };  // it0: GPU iteration count at dispatch
+    std::mutex mu;
+    std::vector<std::vector<Out>> per_gpu;
+    void add(int g, const Out& o) {
+        std::lock_guard<std::mutex> lk(mu);
+        per_gpu[g].push_back(o);
+    }
+    void remove(int g, std::size_t id) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto& v = per_gpu[g];
+        for (std::size_t i = 0; i < v.size(); ++i)
+            if (v[i].id == id) { v[i] = v.back(); v.pop_back(); return; }
+    }
+};
+Tracker* g_tracker = nullptr;
+
 class LocalSink : public Sink {
 public:
     explicit LocalSink(OutputPool* pool) : pool_(pool) {}
-    void complete(std::size_t id, int, std::vector<int>&& gen, float* out, int) override {
+    void complete(std::size_t id, int, std::vector<int>&& gen, float* out, int gpu) override {
         if (g_req_recs && id < g_req_recs->size()) (*g_req_recs)[id].t_done = now_s();
+        if (g_tracker) g_tracker->remove(gpu, id);
         Tensor logits = Tensor::adopt({1, static_cast<std::size_t>(STEPS), ROW}, out,
                                       TensorRelease{&OutputPool::release_cb, pool_});
         std::vector<std::vector<int>> g(1);
@@ -405,6 +426,7 @@ public:
         stats_ = env_int("MC_STATS", 0) != 0;
         hp_reserve_ = env_int("MC_HP_RESERVE", 1);
         hp_prio_ = env_int("MC_HP_PRIO", 5);
+        dispatch_ = env_int("MC_DISPATCH", 1);
 
         std::vector<int> counts(size_);
         MPI_Allgather(&ndev, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
@@ -432,7 +454,9 @@ public:
         for (int d = 0; d < ndev; ++d) workers_.emplace_back(new Worker(models_[d].get(), base + d));
         remote_load_.reset(new std::atomic<int>[gpus_.size()]);
         remote_end_.reset(new std::atomic<double>[gpus_.size()]);
-        for (std::size_t i = 0; i < gpus_.size(); ++i) { remote_load_[i] = 0; remote_end_[i] = 0.0; }
+        remote_iters_.reset(new std::atomic<long>[gpus_.size()]);
+        for (std::size_t i = 0; i < gpus_.size(); ++i) { remote_load_[i] = 0; remote_end_[i] = 0.0; remote_iters_[i] = 0; }
+        tracker_.per_gpu.assign(gpus_.size(), {});
     }
 
     void run() {
@@ -451,10 +475,46 @@ private:
         if (gpus_[g].rank == 0) return workers_[gpus_[g].local]->est_end.load();
         return remote_end_[g].load();
     }
+    long iters_of(int g) const {
+        if (gpus_[g].rank == 0) return workers_[gpus_[g].local]->iters.load();
+        return remote_iters_[g].load();
+    }
+
+    // Weighted greedy dispatch: the GPU minimizing prio * (estimated finish of
+    // the new request) + (estimated delay it adds to that GPU's outstanding
+    // requests, weighted by their priorities), from the iteration cost model.
+    // Low-priority requests never use the first hp_reserve_ GPUs.
+    int pick_greedy(int prio, int len, bool hp, double now) {
+        const int G = static_cast<int>(gpus_.size());
+        int best = -1;
+        double best_cost = 0;
+        std::lock_guard<std::mutex> lk(tracker_.mu);
+        for (int g = 0; g < G; ++g) {
+            if (!hp && hp_reserve_ > 0 && hp_reserve_ < G && g < hp_reserve_) continue;
+            const long itn = iters_of(g);
+            int R0 = 0, T0 = 0;
+            for (const auto& o : tracker_.per_gpu[g]) { ++R0; T0 += itn > o.it0 ? 1 : o.len; }
+            const double d0 = R0 ? predict_iter_ms(std::max(T0, 1), R0) : 0.0;
+            const double d1 = predict_iter_ms(T0 + len, R0 + 1);
+            const double dd0 = R0 ? predict_iter_ms(R0, R0) : 0.0;
+            const double dd1 = predict_iter_ms(R0 + 1, R0 + 1);
+            double slow = 0;
+            for (const auto& o : tracker_.per_gpu[g]) {
+                const long gen = std::max(0L, std::min(7L, itn - o.it0 - 1));
+                slow += o.prio * ((d1 - d0) + (dd1 - dd0) * static_cast<double>(7 - gen));
+            }
+            const double rem = std::max(0.0, end_of(g) - now) * 1e3;
+            const double cost = prio * (rem + d1 + 7 * dd1) + slow;
+            if (best < 0 || cost < best_cost) { best = g; best_cost = cost; }
+        }
+        return best;
+    }
 
     void run_root() {
         for (std::size_t i = 0; i < gpus_.size(); ++i) remote_end_[i] = 0.0;
         for (auto& w : workers_) w->est_end = 0.0;
+        for (auto& v : tracker_.per_gpu) v.clear();
+        g_tracker = &tracker_;
         LocalSink sink(pool_.get());
         for (auto& w : workers_) w->start(&sink, pool_.get());
         std::thread receiver;
@@ -487,6 +547,8 @@ private:
                 int best = -1, best_load = 1 << 30;
                 double best_end = 0;
                 const double now = now_s();
+                if (dispatch_ == 1) best = pick_greedy(prios[k], static_cast<int>(inputs[k].size()), hp, now);
+                else
                 for (int j = 0; j < G; ++j) {
                     const int g = (rr + j) % G;
                     if (hp_reserve_ > 0 && hp_reserve_ < G && (g < hp_reserve_) != hp) continue;
@@ -501,6 +563,7 @@ private:
                 req.tokens = std::move(inputs[k]);
                 const GpuRef ref = gpus_[best];
                 if (g_req_recs && req.id < recs.size()) recs[req.id] = ReqRec{req.prio, best, tdq, 0};
+                tracker_.add(best, Tracker::Out{req.id, req.prio, static_cast<int>(req.tokens.size()), iters_of(best)});
                 if (ref.rank == 0) {
                     workers_[ref.local]->load.fetch_add(1);
                     workers_[ref.local]->push(std::move(req));
@@ -521,6 +584,7 @@ private:
         print_stats();
         if (stats_ && env_int("MC_STATS", 0) >= 2) dump_timeline(recs, epoch);
         g_req_recs = nullptr;
+        g_tracker = nullptr;
     }
 
     void dump_timeline(const std::vector<ReqRec>& recs, double epoch) {
@@ -567,10 +631,13 @@ private:
                 continue;
             }
             if (st.MPI_TAG == TAG_STATUS) {
-                double msg[2];
-                MPI_Recv(msg, 2, MPI_DOUBLE, st.MPI_SOURCE, TAG_STATUS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                double msg[3];
+                MPI_Recv(msg, 3, MPI_DOUBLE, st.MPI_SOURCE, TAG_STATUS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
                 const int g = static_cast<int>(msg[0]);
-                if (g >= 0 && g < static_cast<int>(gpus_.size())) remote_end_[g].store(now_s() + msg[1]);
+                if (g >= 0 && g < static_cast<int>(gpus_.size())) {
+                    remote_end_[g].store(now_s() + msg[1]);
+                    remote_iters_[g].store(static_cast<long>(msg[2]));
+                }
                 continue;
             }
             if (st.MPI_TAG != TAG_RESULT) throw std::runtime_error("unexpected MPI tag on rank 0");
@@ -584,6 +651,7 @@ private:
             std::vector<std::vector<int>> gen(1);
             gen[0].assign(h + 5, h + 5 + n);
             remote_load_[g].fetch_sub(1);
+            if (g_tracker) g_tracker->remove(g, id);
             if (g_req_recs && id < g_req_recs->size()) (*g_req_recs)[id].t_done = now_s();
             Tensor logits = Tensor::adopt({1, static_cast<std::size_t>(STEPS), ROW}, buf,
                                           TensorRelease{&OutputPool::release_cb, pool_.get()});
@@ -594,9 +662,9 @@ private:
     void run_remote() {
         RemoteSink sink(pool_.get());
         for (auto& w : workers_) {
-            w->on_iteration = [](int gpu, double rem) {
-                const double msg[2] = {static_cast<double>(gpu), rem};
-                MPI_Send(msg, 2, MPI_DOUBLE, 0, TAG_STATUS, MPI_COMM_WORLD);
+            w->on_iteration = [](int gpu, double rem, long it) {
+                const double msg[3] = {static_cast<double>(gpu), rem, static_cast<double>(it)};
+                MPI_Send(msg, 3, MPI_DOUBLE, 0, TAG_STATUS, MPI_COMM_WORLD);
             };
         }
         for (auto& w : workers_) w->start(&sink, pool_.get());
@@ -639,6 +707,9 @@ private:
     bool stats_ = false;
     int hp_reserve_ = 1;  // GPUs dedicated to high-priority requests
     int hp_prio_ = 5;     // priority threshold of "high priority"
+    int dispatch_ = 1;    // 1: weighted greedy, 0: least loaded
+    Tracker tracker_;
+    std::unique_ptr<std::atomic<long>[]> remote_iters_;
     std::vector<GpuRef> gpus_;
     std::vector<std::unique_ptr<gpu::GpuModel>> models_;
     std::vector<std::unique_ptr<Worker>> workers_;
