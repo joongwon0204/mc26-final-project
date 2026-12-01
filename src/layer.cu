@@ -746,6 +746,7 @@ __global__ void __launch_bounds__(RT) embed_ln_kernel(const Plan* __restrict__ p
 // (deterministic) layer norm of row t and produces the logits of experts
 // 4q..4q+3; block (t, 0) also writes the BF16 planes of hn. The last block to
 // finish routes every token and groups the assignments by expert.
+template <int EPB>
 __global__ void __launch_bounds__(RT) ln_route_kernel(
     const float* __restrict__ H, const float* __restrict__ lw, const float* __restrict__ lb,
     const float* __restrict__ gate, bf16* __restrict__ HN, float* __restrict__ logits, int2* __restrict__ exp_ids,
@@ -761,12 +762,12 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
     const int T = gridDim.x;
     const std::size_t o = static_cast<std::size_t>(t) * HID;
     // router weights do not depend on this layer's activations: load them first
-    float4 gw[4][RV];
+    float4 gw[EPB][RV];
 #pragma unroll
-    for (int e = 0; e < 4; ++e)
+    for (int e = 0; e < EPB; ++e)
 #pragma unroll
         for (int i = 0; i < RV; ++i)
-            gw[e][i] = __ldg(reinterpret_cast<const float4*>(gate + static_cast<std::size_t>(4 * q + e) * HID + (threadIdx.x + i * RT) * 4));
+            gw[e][i] = __ldg(reinterpret_cast<const float4*>(gate + static_cast<std::size_t>(EPB * q + e) * HID + (threadIdx.x + i * RT) * 4));
     float4 v[RV];
 #pragma unroll
     for (int i = 0; i < RV; ++i) v[i] = *reinterpret_cast<const float4*>(H + o + (threadIdx.x + i * RT) * 4);
@@ -797,9 +798,9 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
             if (q == 0) split_store4(y, HN + o + c, XN_PLANE);
         }
     }
-    float a[4];
+    float a[EPB];
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
+    for (int e = 0; e < EPB; ++e) {
         float s = 0.f;
 #pragma unroll
         for (int i = 0; i < RV; ++i)
@@ -807,6 +808,21 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
         a[e] = s;
     }
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    // Lane reduction: an xor butterfly over bits 16, 8, 4, 2, 1 (with 4 experts
+    // the first two stages also distribute the experts over lanes); both forms
+    // add the same pairs in the same tree.
+    if constexpr (EPB == 1) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a[0] += __shfl_xor_sync(0xffffffffu, a[0], o);
+        if (lane == 0) rl[w][0] = a[0];
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float score = 0.f;
+#pragma unroll
+            for (int k = 0; k < RT / 32; ++k) score += rl[k][0];
+            logits[t * NEXP + q] = score;
+        }
+    } else {
 #pragma unroll
     for (int half = 2, bit = 16; half >= 1; half >>= 1, bit >>= 1) {
         const bool up = (lane & bit) != 0;
@@ -828,25 +844,41 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
         for (int k = 0; k < RT / 32; ++k) score += rl[k][threadIdx.x];
         logits[t * NEXP + 4 * q + threadIdx.x] = score;
     }
+    }
     if (threadIdx.x == 0) {
         __threadfence();
         const int prev = atomicAdd(counter, 1);
-        s_last = (prev == 4 * T - 1);
+        s_last = (prev == static_cast<int>(gridDim.y) * T - 1);
         if (s_last) *counter = 0;
     }
     __syncthreads();
     if (!s_last) return;
     __threadfence();
 
-    // routing (exact replica of the reference rule), one thread per token
-    for (int tt = threadIdx.x; tt < T; tt += RT) {
+    // routing (exact replica of the reference rule): the 16 lanes of a half-warp
+    // quantize one score each (a division apiece, so this is spread out), then
+    // every lane gathers them and lane 0 of the half-warp scans in expert order
+    // (for many tokens one thread per token is already parallel enough)
+    const bool split = T <= 2 * (RT / 16);
+    for (int tt0 = 0; tt0 < T; tt0 += split ? RT / 16 : RT) {
+        const int tt = tt0 + (split ? (threadIdx.x >> 4) : threadIdx.x);
         float sc[NEXP];
-#pragma unroll
-        for (int e = 0; e < NEXP; ++e) {
+        auto quant = [&](int e) {
             const float score = __ldcg(&logits[tt * NEXP + e]);
             const float rounded = floorf(fabsf(score) / mc26::ROUTER_SCORE_QUANTUM + 0.5f) * mc26::ROUTER_SCORE_QUANTUM;
-            sc[e] = score < 0.0f ? -rounded : rounded;
+            return score < 0.0f ? -rounded : rounded;
+        };
+        if (split) {
+            const float qv = tt < T ? quant(threadIdx.x & 15) : 0.f;
+#pragma unroll
+            for (int e = 0; e < NEXP; ++e) sc[e] = __shfl_sync(0xffffffffu, qv, (lane & 16) + e);
+            if ((threadIdx.x & 15) != 0) continue;
+        } else {
+            if (tt >= T) continue;
+#pragma unroll
+            for (int e = 0; e < NEXP; ++e) sc[e] = quant(e);
         }
+        if (tt >= T) continue;
         int first = -1;
         float bv = -INFINITY;
 #pragma unroll
@@ -877,17 +909,22 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
         if (lane == 0) cnt[e] = c;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        int oo = 0, n = 0;
-        for (int i = 0; i < NEXP; ++i) {
-            off[i] = oo;
-            for (int r = 0; r < cnt[i]; r += bt) tiles[n++] = make_int4(i, oo + r, min(bt, cnt[i] - r), 0);
-            oo += cnt[i];
+    if (w == 0) {  // offsets and tile list (expert order) via inclusive scans over lanes 0..15
+        const int c = lane < NEXP ? cnt[lane] : 0;
+        const int nt = (c + bt - 1) / bt;
+        int sc_c = c, sc_t = nt;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, sc_c, o), z = __shfl_up_sync(0xffffffffu, sc_t, o);
+            if (lane >= o) { sc_c += y; sc_t += z; }
         }
-        off[NEXP] = oo;
-        *num_tiles = n;
-        if (count_log)
-            for (int i = 0; i < NEXP; ++i) count_log[i] = cnt[i];
+        if (lane < NEXP) {
+            const int oo = sc_c - c, tb = sc_t - nt;
+            off[lane] = oo;
+            for (int k = 0; k < nt; ++k) tiles[tb + k] = make_int4(lane, oo + k * bt, min(bt, c - k * bt), 0);
+            if (count_log) count_log[lane] = c;
+        }
+        if (lane == NEXP - 1) { off[NEXP] = sc_c; *num_tiles = sc_t; }
     }
     __syncthreads();
     for (int ee = 0; ee < 2; ++ee) {
@@ -1582,10 +1619,17 @@ void GpuModel::enqueue_forward(int buf, int T, int R, int n_items) {
                                                                n_items, 1);
         gemm(1, 2, ao_, QDIM, nullptr, TL, L.wo, 0, {L.o_c, L.o_d, 0, cw_ok_[l][1]}, HID, QDIM, nullptr, nullptr, TL, s, L.bo, x_, h_,
              last ? last_tok : nullptr);
-        ln_route_kernel<<<dim3(TL, 4), RT, 0, stream_>>>(h_, L.ln2_w, L.ln2_b, L.gate, hn_, rlogits_, exp_ids_,
-                                                          group_ctr_, moe_ci.bt, assign_tok_,
-                                                          reinterpret_cast<int*>(tok_rows_), tiles_, num_tiles_,
-                                                          count_log_ ? count_log_ + l * NEXP : nullptr);
+        // few tokens: one expert per block (16 blocks per token) to spread the router weights
+        if (TL <= 16)
+            ln_route_kernel<1><<<dim3(TL, NEXP), RT, 0, stream_>>>(h_, L.ln2_w, L.ln2_b, L.gate, hn_, rlogits_, exp_ids_,
+                                                                   group_ctr_, moe_ci.bt, assign_tok_,
+                                                                   reinterpret_cast<int*>(tok_rows_), tiles_, num_tiles_,
+                                                                   count_log_ ? count_log_ + l * NEXP : nullptr);
+        else
+            ln_route_kernel<4><<<dim3(TL, NEXP / 4), RT, 0, stream_>>>(h_, L.ln2_w, L.ln2_b, L.gate, hn_, rlogits_, exp_ids_,
+                                                                       group_ctr_, moe_ci.bt, assign_tok_,
+                                                                       reinterpret_cast<int*>(tok_rows_), tiles_, num_tiles_,
+                                                                       count_log_ ? count_log_ + l * NEXP : nullptr);
         gemm(2, 1, hn_, HID, assign_tok_, 2 * TL, L.w13, static_cast<long long>(HID) * 2 * INTER,
              {L.w13_c, L.w13_d, (2 * INTER / 16) * (HID / 64), cw_ok_[l][2]}, 2 * INTER, HID, tiles_, num_tiles_, 2 * TL, s);
         gemm(3, 0, act_, INTER, nullptr, 2 * TL, L.w2, static_cast<long long>(INTER) * HID,
