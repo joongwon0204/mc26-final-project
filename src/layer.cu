@@ -678,7 +678,11 @@ __global__ void __launch_bounds__(C::NTH) cwr_gemm_kernel(TcArgs g) {
     X(R8d4, 4, 1, 1, 1, 64, 4, 2)        /* 64 x 8            */ \
     X(R16d3, 4, 1, 1, 2, 64, 3, 2)       /* 64 x 16           */ \
     X(RB8d3, 8, 1, 1, 1, 64, 3, 2)       /* 128 x 8, 8 warps  */ \
-    X(RB16d3, 8, 1, 1, 2, 64, 3, 2)      /* 128 x 16, 8 warps */
+    X(RB16d3, 8, 1, 1, 2, 64, 3, 2)      /* 128 x 16, 8 warps */ \
+    X(G64s2, 4, 2, 2, 4, 32, 2, 0)       /* 128 x 64, 8 warps */ \
+    X(G64s3, 4, 2, 2, 4, 32, 3, 0)       /* 128 x 64, 8 warps */ \
+    X(G128s2, 4, 2, 2, 8, 32, 2, 0)      /* 128 x 128, 8 warps */ \
+    X(H64s2, 8, 1, 2, 8, 32, 2, 0)       /* 256 x 64, 8 warps */
 template <int WN, int WT, int MT, int NT8, int BK, int ST, int WM>
 using TcSel = std::conditional_t<WM == 2, Tr<WN, NT8, ST>, Tc<WN, WT, MT, NT8, BK, ST, WM == 1>>;
 #define TC_DECL(name, a, b, c, d, e, f, g) using Tc##name = TcSel<a, b, c, d, e, f, g>;
@@ -952,116 +956,139 @@ __global__ void __launch_bounds__(RT) moe_epilogue_ln_kernel(const float* __rest
 // 4*g + h for every query of the chunk.
 // ---------------------------------------------------------------------------
 constexpr int AT = 128;
-constexpr int KPAD = HDIM + 1;  // padded K rows: lane-per-key reads are conflict free
+// padded K rows (16-byte aligned): lane-per-key 128-bit reads are conflict free,
+// since a 128-bit shared load is served in quarter-warp phases
+constexpr int KPAD = HDIM + 4;
+__device__ __forceinline__ float4 rope_rotate(const float4 x, const float4 xp, const float2* __restrict__ cs, bool first_half) {
+    const float2 c0 = cs[0], c1 = cs[1], c2 = cs[2], c3 = cs[3];
+    float4 r;
+    if (first_half) {
+        r.x = x.x * c0.x - xp.x * c0.y; r.y = x.y * c1.x - xp.y * c1.y;
+        r.z = x.z * c2.x - xp.z * c2.y; r.w = x.w * c3.x - xp.w * c3.y;
+    } else {
+        r.x = x.x * c0.x + xp.x * c0.y; r.y = x.y * c1.x + xp.y * c1.y;
+        r.z = x.z * c2.x + xp.z * c2.y; r.w = x.w * c3.x + xp.w * c3.y;
+    }
+    return r;
+}
+
 __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__ QKV, const Plan* __restrict__ plan,
                                                        const float2* __restrict__ rope, float* __restrict__ kc,
                                                        float* __restrict__ vc, int layer, bf16* __restrict__ AO,
                                                        int item_base, int compact) {
-    __shared__ float Ks[MAX_POS][KPAD];
+    __shared__ __align__(16) float Ks[MAX_POS][KPAD];
     __shared__ __align__(16) float Vs[MAX_POS][HDIM];
     __shared__ __align__(16) float qs[AT / 32][HDIM];
-    const int4 item = plan->item[item_base + blockIdx.x];  // (seq, q_begin, q_count, first written query)
-    const SeqDesc sd = plan->seq[item.x];
+    const int4 item = plan->item[item_base + blockIdx.x];    // (seq, q_begin, q_count, first written query)
+    const int4 isd = plan->item_sd[item_base + blockIdx.x];  // (slot, tok_begin, pos_begin, -)
+    const int slot = isd.x, tok_begin = isd.y, pos_begin = isd.z;
     const int g = blockIdx.y;
     const int q0 = item.y, qn = item.z;
-    const int npos = sd.pos_begin + q0 + qn;  // keys needed: [0, npos)
-    const std::size_t base = (static_cast<std::size_t>(sd.slot) * NLAYER + layer) * MAX_POS * KVDIM + g * HDIM;
-    // cached positions: issue every load before the first shared-memory store so
-    // that all of them are in flight together
-    constexpr int LD_IT = (MAX_POS * 32 + AT - 1) / AT;
-    {
-        float4 kb[LD_IT], vb[LD_IT];
-        const int ncache = min(sd.pos_begin, npos) * 32;
-#pragma unroll
-        for (int it = 0; it < LD_IT; ++it) {
-            const int idx = threadIdx.x + it * AT;
-            if (idx < ncache) {
-                const int pp = idx >> 5, c = (idx & 31) * 4;
-                kb[it] = *reinterpret_cast<const float4*>(kc + base + pp * KVDIM + c);
-                vb[it] = *reinterpret_cast<const float4*>(vc + base + pp * KVDIM + c);
-            }
-        }
-#pragma unroll
-        for (int it = 0; it < LD_IT; ++it) {
-            const int idx = threadIdx.x + it * AT;
-            if (idx < ncache) {
-                const int pp = idx >> 5, c = (idx & 31) * 4;
-                Ks[pp][c] = kb[it].x; Ks[pp][c + 1] = kb[it].y; Ks[pp][c + 2] = kb[it].z; Ks[pp][c + 3] = kb[it].w;
-                *reinterpret_cast<float4*>(&Vs[pp][c]) = vb[it];
-            }
-        }
-    }
-    for (int idx = sd.pos_begin * 32 + threadIdx.x; idx < npos * 32; idx += AT) {
-        const int pp = idx >> 5, c = (idx & 31) * 4;
-        float4 k4, v4;
-        {
-            const int t = sd.tok_begin + pp - sd.pos_begin;
-            const float* row = QKV + static_cast<std::size_t>(t) * QKVDIM;
-            const float4 x = *reinterpret_cast<const float4*>(row + QDIM + g * HDIM + c);
-            const float4 xp = *reinterpret_cast<const float4*>(row + QDIM + g * HDIM + (c ^ 64));
-            const int j = c & 63;
-            const float2 c0 = rope[pp * 64 + j], c1 = rope[pp * 64 + j + 1];
-            const float2 c2 = rope[pp * 64 + j + 2], c3 = rope[pp * 64 + j + 3];
-            if (c < 64) {
-                k4.x = x.x * c0.x - xp.x * c0.y; k4.y = x.y * c1.x - xp.y * c1.y;
-                k4.z = x.z * c2.x - xp.z * c2.y; k4.w = x.w * c3.x - xp.w * c3.y;
-            } else {
-                k4.x = x.x * c0.x + xp.x * c0.y; k4.y = x.y * c1.x + xp.y * c1.y;
-                k4.z = x.z * c2.x + xp.z * c2.y; k4.w = x.w * c3.x + xp.w * c3.y;
-            }
-            v4 = *reinterpret_cast<const float4*>(row + QDIM + KVDIM + g * HDIM + c);
-            if (pp >= sd.pos_begin + item.w) {  // this item owns the cache write
-                *reinterpret_cast<float4*>(kc + base + pp * KVDIM + c) = k4;
-                *reinterpret_cast<float4*>(vc + base + pp * KVDIM + c) = v4;
-            }
-        }
-        Ks[pp][c] = k4.x; Ks[pp][c + 1] = k4.y; Ks[pp][c + 2] = k4.z; Ks[pp][c + 3] = k4.w;
-        *reinterpret_cast<float4*>(&Vs[pp][c]) = v4;
-    }
-    __syncthreads();
+    const int npos = pos_begin + q0 + qn;  // keys needed: [0, npos)
+    const std::size_t base = (static_cast<std::size_t>(slot) * NLAYER + layer) * MAX_POS * KVDIM + g * HDIM;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = g * 4 + w;
+
+    // Issue every global load of the prologue before using any of them: cached
+    // K/V rows, the K/V projections of new positions (first NEW_IT * AT / 32
+    // of them) and this warp's first query.
+    constexpr int LD_IT = (MAX_POS * 32 + AT - 1) / AT;
+    constexpr int NEW_IT = 2;
+    const int ncache = pos_begin * 32, nall = npos * 32;
+    float4 kb[LD_IT], vb[LD_IT];
+#pragma unroll
+    for (int it = 0; it < LD_IT; ++it) {
+        const int idx = threadIdx.x + it * AT;
+        if (idx < ncache) {
+            const int pp = idx >> 5, c = (idx & 31) * 4;
+            kb[it] = *reinterpret_cast<const float4*>(kc + base + pp * KVDIM + c);
+            vb[it] = *reinterpret_cast<const float4*>(vc + base + pp * KVDIM + c);
+        }
+    }
+    float4 nx[NEW_IT], nxp[NEW_IT], nv[NEW_IT];
+#pragma unroll
+    for (int it = 0; it < NEW_IT; ++it) {
+        const int idx = ncache + threadIdx.x + it * AT;
+        if (idx < nall) {
+            const int pp = idx >> 5, c = (idx & 31) * 4;
+            const float* row = QKV + static_cast<std::size_t>(tok_begin + pp - pos_begin) * QKVDIM;
+            nx[it] = *reinterpret_cast<const float4*>(row + QDIM + g * HDIM + c);
+            nxp[it] = *reinterpret_cast<const float4*>(row + QDIM + g * HDIM + (c ^ 64));
+            nv[it] = *reinterpret_cast<const float4*>(row + QDIM + KVDIM + g * HDIM + c);
+        }
+    }
+    float4 qx, qxp;
+    {
+        const float* row = QKV + static_cast<std::size_t>(tok_begin + q0) * QKVDIM + h * HDIM;
+        qx = *reinterpret_cast<const float4*>(row + lane * 4);
+        qxp = *reinterpret_cast<const float4*>(row + ((lane * 4) ^ 64));
+    }
+
+    auto put_new = [&](int idx, float4 x, float4 xp, float4 v4) {
+        const int pp = idx >> 5, c = (idx & 31) * 4;
+        const float4 k4 = rope_rotate(x, xp, rope + pp * 64 + (c & 63), c < 64);
+        if (pp >= pos_begin + item.w) {  // this item owns the cache write
+            *reinterpret_cast<float4*>(kc + base + pp * KVDIM + c) = k4;
+            *reinterpret_cast<float4*>(vc + base + pp * KVDIM + c) = v4;
+        }
+        *reinterpret_cast<float4*>(&Ks[pp][c]) = k4;
+        *reinterpret_cast<float4*>(&Vs[pp][c]) = v4;
+    };
+#pragma unroll
+    for (int it = 0; it < LD_IT; ++it) {
+        const int idx = threadIdx.x + it * AT;
+        if (idx < ncache) {
+            const int pp = idx >> 5, c = (idx & 31) * 4;
+            *reinterpret_cast<float4*>(&Ks[pp][c]) = kb[it];
+            *reinterpret_cast<float4*>(&Vs[pp][c]) = vb[it];
+        }
+    }
+#pragma unroll
+    for (int it = 0; it < NEW_IT; ++it) {
+        const int idx = ncache + threadIdx.x + it * AT;
+        if (idx < nall) put_new(idx, nx[it], nxp[it], nv[it]);
+    }
+    for (int idx = ncache + NEW_IT * AT + threadIdx.x; idx < nall; idx += AT) {  // long prefill chunks
+        const int pp = idx >> 5, c = (idx & 31) * 4;
+        const float* row = QKV + static_cast<std::size_t>(tok_begin + pp - pos_begin) * QKVDIM;
+        put_new(idx, *reinterpret_cast<const float4*>(row + QDIM + g * HDIM + c),
+                *reinterpret_cast<const float4*>(row + QDIM + g * HDIM + (c ^ 64)),
+                *reinterpret_cast<const float4*>(row + QDIM + KVDIM + g * HDIM + c));
+    }
+    __syncthreads();
     const float scale = sqrtf(static_cast<float>(HDIM));
     for (int qi = q0; qi < q0 + qn; ++qi) {
-        const int t = sd.tok_begin + qi;
-        const int pos = sd.pos_begin + qi;
+        const int t = tok_begin + qi;
+        const int pos = pos_begin + qi;
         const int nk = pos + 1;
-        {
+        if (qi > q0) {
             const float* row = QKV + static_cast<std::size_t>(t) * QKVDIM + h * HDIM;
-            const float4 x = *reinterpret_cast<const float4*>(row + lane * 4);
-            const float4 xp = *reinterpret_cast<const float4*>(row + ((lane * 4) ^ 64));
-            const int j = (lane * 4) & 63;
-            const float2 c0 = rope[pos * 64 + j], c1 = rope[pos * 64 + j + 1];
-            const float2 c2 = rope[pos * 64 + j + 2], c3 = rope[pos * 64 + j + 3];
-            float4 qv;
-            if (lane < 16) {
-                qv.x = x.x * c0.x - xp.x * c0.y; qv.y = x.y * c1.x - xp.y * c1.y;
-                qv.z = x.z * c2.x - xp.z * c2.y; qv.w = x.w * c3.x - xp.w * c3.y;
-            } else {
-                qv.x = x.x * c0.x + xp.x * c0.y; qv.y = x.y * c1.x + xp.y * c1.y;
-                qv.z = x.z * c2.x + xp.z * c2.y; qv.w = x.w * c3.x + xp.w * c3.y;
-            }
-            *reinterpret_cast<float4*>(&qs[w][lane * 4]) = qv;
+            qx = *reinterpret_cast<const float4*>(row + lane * 4);
+            qxp = *reinterpret_cast<const float4*>(row + ((lane * 4) ^ 64));
         }
+        *reinterpret_cast<float4*>(&qs[w][lane * 4]) = rope_rotate(qx, qxp, rope + pos * 64 + ((lane * 4) & 63), lane < 16);
         __syncwarp();
         float sc0 = -INFINITY, sc1 = -INFINITY;
         {
             const int r0 = min(lane, nk - 1), r1 = min(lane + 32, nk - 1);
             float a0 = 0.f, a1 = 0.f, b0 = 0.f, b1 = 0.f;
+            // a0 sums the even dimensions in order, a1 the odd ones (128-bit loads)
             if (nk > 32) {
-#pragma unroll 8
-                for (int d = 0; d < HDIM; d += 2) {
-                    const float qa = qs[w][d], qb = qs[w][d + 1];
-                    a0 += qa * Ks[r0][d];
-                    a1 += qb * Ks[r0][d + 1];
-                    b0 += qa * Ks[r1][d];
-                    b1 += qb * Ks[r1][d + 1];
+#pragma unroll 4
+                for (int d = 0; d < HDIM; d += 4) {
+                    const float4 qv = *reinterpret_cast<const float4*>(&qs[w][d]);
+                    const float4 k0 = *reinterpret_cast<const float4*>(&Ks[r0][d]);
+                    const float4 k1 = *reinterpret_cast<const float4*>(&Ks[r1][d]);
+                    a0 += qv.x * k0.x; a1 += qv.y * k0.y; b0 += qv.x * k1.x; b1 += qv.y * k1.y;
+                    a0 += qv.z * k0.z; a1 += qv.w * k0.w; b0 += qv.z * k1.z; b1 += qv.w * k1.w;
                 }
             } else {  // at most 32 keys: one key per lane (same summation order as above)
-#pragma unroll 8
-                for (int d = 0; d < HDIM; d += 2) {
-                    a0 += qs[w][d] * Ks[r0][d];
-                    a1 += qs[w][d + 1] * Ks[r0][d + 1];
+#pragma unroll 4
+                for (int d = 0; d < HDIM; d += 4) {
+                    const float4 qv = *reinterpret_cast<const float4*>(&qs[w][d]);
+                    const float4 k0 = *reinterpret_cast<const float4*>(&Ks[r0][d]);
+                    a0 += qv.x * k0.x; a1 += qv.y * k0.y;
+                    a0 += qv.z * k0.z; a1 += qv.w * k0.w;
                 }
             }
             if (lane < nk) sc0 = (a0 + a1) / scale;
@@ -1072,11 +1099,19 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
         const float p1 = lane + 32 < nk ? expf(sc1 - m) : 0.f;
         const float den = warp_sum(p0 + p1);
         float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
-        for (int j = 0; j < nk; ++j) {
-            const float pj = __shfl_sync(0xffffffffu, j < 32 ? p0 : p1, j & 31) / den;
+        // normalize once per lane: the same quotients as dividing inside the
+        // loop, but without a division (and its slow-path branch) per key
+        const float n0 = p0 / den, n1 = p1 / den;
+        auto pv = [&](int j) {
+            const float pj = __shfl_sync(0xffffffffu, j < 32 ? n0 : n1, j & 31);
             const float4 v = *reinterpret_cast<const float4*>(&Vs[j][lane * 4]);
             o.x += pj * v.x; o.y += pj * v.y; o.z += pj * v.z; o.w += pj * v.w;
+        };
+        int j = 0;
+        for (; j + 4 <= nk; j += 4) {  // same accumulation order as one key at a time
+            pv(j); pv(j + 1); pv(j + 2); pv(j + 3);
         }
+        for (; j < nk; ++j) pv(j);
         const int orow = compact ? item.x : t;  // compact: one output row per sequence
         split_store4(o, AO + static_cast<std::size_t>(orow) * QDIM + h * HDIM + lane * 4, AO_PLANE);
         __syncwarp();
@@ -1462,14 +1497,17 @@ int GpuModel::launch() {
         int n = 0;
         for (int r = 0; r < R; ++r) {
             const SeqDesc& sd = h_plan_->seq[r];
-            for (int q = 0; q < sd.n_tok; q += ATT_QC)
+            for (int q = 0; q < sd.n_tok; q += ATT_QC) {
+                h_plan_->item_sd[n] = make_int4(sd.slot, sd.tok_begin, sd.pos_begin, 0);
                 h_plan_->item[n++] = make_int4(r, q, std::min(ATT_QC, sd.n_tok - q), q);
+            }
         }
         h_plan_->n_items = n;
         // last layer: only the final token of each sequence needs attention output
         for (int r = 0; r < R; ++r) {
             const SeqDesc& sd = h_plan_->seq[r];
             h_plan_->item[n + r] = make_int4(r, sd.n_tok - 1, 1, 0);
+            h_plan_->item_sd[n + r] = make_int4(sd.slot, sd.tok_begin, sd.pos_begin, 0);
         }
     }
     std::memcpy(h_outptr_ + buf * R_MAX, h_plan_->out_ptr, R * sizeof(float*));

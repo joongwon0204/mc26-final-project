@@ -64,6 +64,7 @@ struct Plan {
     SeqDesc seq[R_MAX];
     float* out_ptr[R_MAX];  // mapped host destination for this sequence's logits
     int4 item[ITEM_MAX];    // attention work items: (seq, first query, query count, first query whose K/V it writes)
+    int4 item_sd[ITEM_MAX]; // the item's sequence: (KV slot, first token row, first position, -)
 };
 
 struct LayerPtrs {
