@@ -19,13 +19,14 @@ export UCX_TLS UCX_NET_DEVICES UCX_MEMTYPE_CACHE
 : "${MC_PREFIX:=1}"
 : "${MC_HP_RESERVE:=1}"
 : "${MC_GRAPHS:=1}"
-export MC_STATS MC_SLOTS MC_T1 MC_PREFIX MC_HP_RESERVE MC_GRAPHS
+: "${MC_CW:=1}"
+export MC_STATS MC_SLOTS MC_T1 MC_PREFIX MC_HP_RESERVE MC_GRAPHS MC_CW
 
 salloc --partition="$PARTITION" --nodes="$NODES" --ntasks-per-node="$RANKS_PER_NODE" \
   --exclusive --gres="gpu:$GPUS_PER_NODE" \
   mpirun --bind-to none --mca pml ucx --mca osc ucx --mca btl self \
     --mca oob_tcp_if_exclude lo,docker0 \
     -x UCX_TLS -x UCX_NET_DEVICES -x UCX_MEMTYPE_CACHE \
-    -x MC_STATS -x MC_SLOTS -x MC_T1 -x MC_PREFIX -x MC_HP_RESERVE -x MC_GRAPHS \
+    -x MC_STATS -x MC_SLOTS -x MC_T1 -x MC_PREFIX -x MC_HP_RESERVE -x MC_GRAPHS -x MC_CW \
     --np "$((NODES * RANKS_PER_NODE))" --map-by "ppr:${RANKS_PER_NODE}:node" \
     ./main "$@"

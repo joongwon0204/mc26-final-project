@@ -17,9 +17,13 @@
 // Weights are kept in BF16. Every float32 weight of this checkpoint is exactly
 // representable in BF16 (the low 16 bits are zero), so this is lossless.
 // GEMMs run on tensor cores with FP32 accumulation; activations are split into
-// three BF16 terms (x = hi + mid + lo, relative error <= 2^-26) so every product
-// keeps FP32-level accuracy. Large weights are stored in 64x64 tiles so that a
-// GEMM pipeline stage streams one contiguous 8 KB block.
+// two BF16 terms (x = hi + lo) and each 64-wide K stage is accumulated in a
+// fresh register tile that is folded into FP32 with round-to-nearest adds.
+// Large weights are stored in 64x64 tiles so that a GEMM pipeline stage streams
+// one contiguous 8 KB block. For the memory-bound (few-token) GEMMs every
+// matrix also has a lossless compressed copy (12 bits per weight: 4-bit
+// exponent code relative to a per-row base + sign/mantissa byte, rare escapes
+// in an exception table) that is decoded to the exact BF16 values in registers.
 namespace gpu {
 
 using bf16 = __nv_bfloat16;
@@ -69,6 +73,11 @@ struct LayerPtrs {
     float* gate;               // [NEXP][HID] (fp32, routing is precision sensitive)
     bf16* w13;                 // [NEXP][2*INTER][HID] (tiled), gate/up rows interleaved in groups of 8
     bf16* w2;                  // [NEXP][HID][INTER] (tiled)
+    // the same matrices in the compressed chunk format (see layer.cu) with per-chunk exception descriptors
+    unsigned char* qkv_c; unsigned* qkv_d;
+    unsigned char* o_c; unsigned* o_d;
+    unsigned char* w13_c; unsigned* w13_d;
+    unsigned char* w2_c; unsigned* w2_d;
 };
 
 class GpuModel {
@@ -102,8 +111,9 @@ private:
     void enqueue_forward(int buf, int T, int R, int n_items);
     // mode 0: write split-K partials to part_; mode 1: W13 -> silu(gate)*up into act planes;
     // mode 2: out = (C + bias) + resid
+    struct CwRef { const unsigned char* data; const unsigned* desc; long long chunks_per_e; };
     void gemm(int which, int mode, const bf16* X, int lda, const int* a_rows, int M, const bf16* W, long long w_stride_e,
-              int N, int K, const int4* tiles, const int* num_tiles, int rows_per_group, int rows_total,
+              CwRef cw, int N, int K, const int4* tiles, const int* num_tiles, int rows_total,
               int& splits, const float* bias = nullptr, const float* resid = nullptr, float* out = nullptr,
               const int* resid_rows = nullptr);
 
@@ -127,6 +137,9 @@ private:
     float* norm_w_ = nullptr;
     float* norm_b_ = nullptr;
     bf16* lm_w_ = nullptr;   // [VOCAB][HID] (tiled)
+    unsigned char* lm_c_ = nullptr; unsigned* lm_d_ = nullptr;  // compressed copy
+    void* cw_arena_ = nullptr;
+    unsigned* cw_exc_ = nullptr;  // exception table of all compressed matrices
     float* lm_b_ = nullptr;
     LayerPtrs layers_[NLAYER];
     float2* rope_ = nullptr; // [MAX_POS][HDIM/2] (cos, sin)
