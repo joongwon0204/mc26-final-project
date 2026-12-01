@@ -118,12 +118,8 @@ __device__ __forceinline__ void split_store1(const float v, bf16* __restrict__ d
 
 // Decodes one compressed chunk into this lane's A fragments (af[k16 step][reg]).
 // Returns true if any of the lane's weights is an escape (needs cw_patch).
-__device__ __forceinline__ bool cw_decode(const unsigned char* ch, int lane, unsigned (&af)[4][4]) {
-    const uint4 cw = *reinterpret_cast<const uint4*>(ch + lane * 16);
-    const uint4 s0 = *reinterpret_cast<const uint4*>(ch + 512 + lane * 32);
-    const uint4 s1 = *reinterpret_cast<const uint4*>(ch + 512 + lane * 32 + 16);
-    const int gq = lane >> 2;
-    const unsigned b0 = ch[1536 + gq], b1 = ch[1536 + gq + 8];
+__device__ __forceinline__ bool cw_decode_regs(const uint4 cw, const uint4 s0, const uint4 s1, unsigned b0, unsigned b1,
+                                               unsigned (&af)[4][4]) {
     const unsigned B0 = (b0 << 7) | (b0 << 23), B1 = (b1 << 7) | (b1 << 23);
     const unsigned cws[4] = {cw.x, cw.y, cw.z, cw.w};
     const unsigned sms[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
@@ -141,6 +137,11 @@ __device__ __forceinline__ bool cw_decode(const unsigned char* ch, int lane, uns
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) t |= cws[ks] & (cws[ks] >> 1) & (cws[ks] >> 2) & (cws[ks] >> 3);
     return (t & 0x11111111u) != 0;
+}
+__device__ __forceinline__ bool cw_decode(const unsigned char* ch, int lane, unsigned (&af)[4][4]) {
+    const int gq = lane >> 2;
+    return cw_decode_regs(*reinterpret_cast<const uint4*>(ch + lane * 16), *reinterpret_cast<const uint4*>(ch + 512 + lane * 32),
+                          *reinterpret_cast<const uint4*>(ch + 512 + lane * 32 + 16), ch[1536 + gq], ch[1536 + gq + 8], af);
 }
 // Replaces escaped weights with their exact BF16 bits. Called by the whole
 // warp: the chunk's exception list is loaded 32 entries at a time (one per
@@ -190,7 +191,7 @@ struct TcArgs {
 template <int WN_, int WT_, int MT_, int NT8_, int BK_, int ST_, bool CW_>
 struct Tc {
     static constexpr int WN = WN_, WT = WT_, MT = MT_, NT8 = NT8_, BK = BK_, ST = ST_;
-    static constexpr bool CW = CW_;
+    static constexpr bool CW = CW_, REG = false;
     static_assert(!CW || (BK == 64 && MT == 1), "compressed weights need BK = 64 and one 16-row block per warp");
     static constexpr int NTH = WN * WT * 32;
     static constexpr int BN = WN * MT * 16;
@@ -204,6 +205,114 @@ struct Tc {
     static constexpr int EPI_BYTES = BT * EPI_LD * 4;
     static constexpr int SMEM = PIPE_BYTES > EPI_BYTES ? PIPE_BYTES : EPI_BYTES;
 };
+
+// Register-streamed compressed GEMM tile (few tokens): WN warps, each owning
+// one 16-row block, NT8 8-token MMA tiles, and D compressed chunks in flight
+// per warp in registers. The CTA's X slice (its whole K range) is staged in
+// shared memory once, so the main loop has no block-wide synchronization.
+template <int WN_, int NT8_, int D_>
+struct Tr {
+    static constexpr int WN = WN_, MT = 1, NT8 = NT8_, D = D_, BK = 64;
+    static constexpr bool CW = true, REG = true;
+    static constexpr int NTH = WN * 32;
+    static constexpr int BN = WN * 16;
+    static constexpr int BT = NT8 * 8;
+    static constexpr int EPI_LD = BN + 4;
+    static constexpr int EPI_BYTES = BT * EPI_LD * 4;
+    static constexpr int SMEM_MAX = 96 * 1024;
+    static int smem_bytes(int k_chunk) {
+        const int x = BT * (k_chunk + 8) * TERMS * 2;
+        return x > EPI_BYTES ? x : EPI_BYTES;
+    }
+};
+
+// Shared GEMM epilogue: stages the accumulators through shared memory and
+// writes partials (mode 0 / split-K), silu(gate) * up planes (mode 1) or
+// (C + bias) [+ resid] (mode 2); split-K partials are reduced in a fixed order
+// by the last CTA of each tile.
+template <class C, int MODE>
+__device__ __forceinline__ void tc_epilogue(const TcArgs& g, const float (&acc)[C::MT][C::NT8][4], unsigned char* smem_raw,
+                                            int rows, int row0, int n0, int tid, int wn, int wt, int lane) {
+    // stage the [token][n] tile through shared memory
+    float* Cs = reinterpret_cast<float*>(smem_raw);
+    const int gq = lane >> 2, tq = lane & 3;
+#pragma unroll
+    for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+        for (int j = 0; j < C::NT8; ++j) {
+            const int nr = wn * C::MT * 16 + mt * 16 + gq;
+            const int tk = wt * C::NT8 * 8 + j * 8 + 2 * tq;
+            Cs[tk * C::EPI_LD + nr] = acc[mt][j][0];
+            Cs[(tk + 1) * C::EPI_LD + nr] = acc[mt][j][1];
+            Cs[tk * C::EPI_LD + nr + 8] = acc[mt][j][2];
+            Cs[(tk + 1) * C::EPI_LD + nr + 8] = acc[mt][j][3];
+        }
+    __syncthreads();
+    constexpr int C4 = C::BN / 4;
+    if (MODE == 0 || gridDim.z > 1) {
+        float* P = g.P + static_cast<std::size_t>(blockIdx.z) * g.p_stride + n0;
+        for (int idx = tid; idx < rows * C4; idx += C::NTH) {
+            const int tk = idx / C4, c4 = (idx % C4) * 4;
+            *reinterpret_cast<float4*>(P + static_cast<std::size_t>(row0 + tk) * g.N + c4) =
+                *reinterpret_cast<const float4*>(Cs + tk * C::EPI_LD + c4);
+        }
+    }
+    if (MODE != 0) {
+        if (gridDim.z > 1) {
+            // split-K fixup: the last CTA of this tile sums the partials in a fixed order
+            __shared__ int s_last;
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) {
+                int* tk = g.tickets + blockIdx.y * gridDim.x + blockIdx.x;
+                const int prev = atomicAdd(tk, 1);
+                s_last = (prev == static_cast<int>(gridDim.z) - 1);
+                if (s_last) *tk = 0;
+            }
+            __syncthreads();
+            if (!s_last) return;
+            __threadfence();
+            for (int idx = tid; idx < rows * C4; idx += C::NTH) {
+                const int tk = idx / C4, c4 = (idx % C4) * 4;
+                const float* src = g.P + static_cast<std::size_t>(row0 + tk) * g.N + n0 + c4;
+                float4 a = __ldcg(reinterpret_cast<const float4*>(src));
+                for (int z = 1; z < static_cast<int>(gridDim.z); ++z) {
+                    const float4 b = __ldcg(reinterpret_cast<const float4*>(src + z * g.p_stride));
+                    a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+                }
+                *reinterpret_cast<float4*>(Cs + tk * C::EPI_LD + c4) = a;
+            }
+            __syncthreads();
+        }
+        if (MODE == 1) {
+            // rows 16j..16j+7 are gate units 8j..8j+7, rows 16j+8..16j+15 the matching up units
+            constexpr int UNITS = C::BN / 2;
+            for (int idx = tid; idx < rows * UNITS; idx += C::NTH) {
+                const int tk = idx / UNITS, ul = idx % UNITS;
+                const int gc = (ul >> 3) * 16 + (ul & 7);
+                const float gv = Cs[tk * C::EPI_LD + gc];
+                const float uv = Cs[tk * C::EPI_LD + gc + 8];
+                const float a = gv / (1.0f + expf(-gv)) * uv;
+                split_store1(a, g.act + static_cast<std::size_t>(row0 + tk) * INTER + n0 / 2 + ul, ACT_PLANE);
+            }
+        } else {
+            for (int idx = tid; idx < rows * C4; idx += C::NTH) {
+                const int tk = idx / C4, c4 = (idx % C4) * 4;
+                const std::size_t o = static_cast<std::size_t>(row0 + tk) * g.N + n0 + c4;
+                const float4 a = *reinterpret_cast<const float4*>(Cs + tk * C::EPI_LD + c4);
+                const float4 b = *reinterpret_cast<const float4*>(g.bias + n0 + c4);
+                float4 h;
+                h.x = a.x + b.x; h.y = a.y + b.y; h.z = a.z + b.z; h.w = a.w + b.w;
+                if (g.resid) {
+                    const int rrow = g.resid_rows ? g.resid_rows[row0 + tk] : row0 + tk;
+                    const float4 r = *reinterpret_cast<const float4*>(g.resid + static_cast<std::size_t>(rrow) * g.N + n0 + c4);
+                    h.x += r.x; h.y += r.y; h.z += r.z; h.w += r.w;
+                }
+                *reinterpret_cast<float4*>(g.out + o) = h;
+            }
+        }
+    }
+}
 
 template <class C, int MODE, int NTERMS>
 __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
@@ -415,116 +524,164 @@ __global__ void __launch_bounds__(C::NTH) tc_gemm_kernel(TcArgs g) {
     }
     cp_async_wait<0>();
     __syncthreads();
+    tc_epilogue<C, MODE>(g, acc, smem_raw, rows, row0, n0, tid, wn, wt, lane);
+}
 
-    // stage the [token][n] tile through shared memory
-    float* Cs = reinterpret_cast<float*>(smem_raw);
-    const int gq = lane >> 2, tq = lane & 3;
-#pragma unroll
-    for (int mt = 0; mt < C::MT; ++mt)
-#pragma unroll
-        for (int j = 0; j < C::NT8; ++j) {
-            const int nr = wn * C::MT * 16 + mt * 16 + gq;
-            const int tk = wt * C::NT8 * 8 + j * 8 + 2 * tq;
-            Cs[tk * C::EPI_LD + nr] = acc[mt][j][0];
-            Cs[(tk + 1) * C::EPI_LD + nr] = acc[mt][j][1];
-            Cs[tk * C::EPI_LD + nr + 8] = acc[mt][j][2];
-            Cs[(tk + 1) * C::EPI_LD + nr + 8] = acc[mt][j][3];
-        }
-    __syncthreads();
-    constexpr int C4 = C::BN / 4;
-    if (MODE == 0 || gridDim.z > 1) {
-        float* P = g.P + static_cast<std::size_t>(blockIdx.z) * g.p_stride + n0;
-        for (int idx = tid; idx < rows * C4; idx += C::NTH) {
-            const int tk = idx / C4, c4 = (idx % C4) * 4;
-            *reinterpret_cast<float4*>(P + static_cast<std::size_t>(row0 + tk) * g.N + c4) =
-                *reinterpret_cast<const float4*>(Cs + tk * C::EPI_LD + c4);
-        }
+template <class C, int MODE, int NTERMS>
+__global__ void __launch_bounds__(C::NTH) cwr_gemm_kernel(TcArgs g) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    int e = 0, row0, rows;
+    if (g.tiles) {
+        if (static_cast<int>(blockIdx.y) >= *g.num_tiles) return;
+        const int4 t = g.tiles[blockIdx.y];
+        e = t.x; row0 = t.y; rows = t.z;
+    } else {
+        row0 = blockIdx.y * C::BT;
+        rows = min(C::BT, g.M - row0);
+        if (rows <= 0) return;
     }
-    if (MODE != 0) {
-        if (gridDim.z > 1) {
-            // split-K fixup: the last CTA of this tile sums the partials in a fixed order
-            __shared__ int s_last;
-            __threadfence();
-            __syncthreads();
-            if (tid == 0) {
-                int* tk = g.tickets + blockIdx.y * gridDim.x + blockIdx.x;
-                const int prev = atomicAdd(tk, 1);
-                s_last = (prev == static_cast<int>(gridDim.z) - 1);
-                if (s_last) *tk = 0;
-            }
-            __syncthreads();
-            if (!s_last) return;
-            __threadfence();
-            for (int idx = tid; idx < rows * C4; idx += C::NTH) {
-                const int tk = idx / C4, c4 = (idx % C4) * 4;
-                const float* src = g.P + static_cast<std::size_t>(row0 + tk) * g.N + n0 + c4;
-                float4 a = __ldcg(reinterpret_cast<const float4*>(src));
-                for (int z = 1; z < static_cast<int>(gridDim.z); ++z) {
-                    const float4 b = __ldcg(reinterpret_cast<const float4*>(src + z * g.p_stride));
-                    a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
-                }
-                *reinterpret_cast<float4*>(Cs + tk * C::EPI_LD + c4) = a;
-            }
-            __syncthreads();
-        }
-        if (MODE == 1) {
-            // rows 16j..16j+7 are gate units 8j..8j+7, rows 16j+8..16j+15 the matching up units
-            constexpr int UNITS = C::BN / 2;
-            for (int idx = tid; idx < rows * UNITS; idx += C::NTH) {
-                const int tk = idx / UNITS, ul = idx % UNITS;
-                const int gc = (ul >> 3) * 16 + (ul & 7);
-                const float gv = Cs[tk * C::EPI_LD + gc];
-                const float uv = Cs[tk * C::EPI_LD + gc + 8];
-                const float a = gv / (1.0f + expf(-gv)) * uv;
-                split_store1(a, g.act + static_cast<std::size_t>(row0 + tk) * INTER + n0 / 2 + ul, ACT_PLANE);
-            }
+    const int n0 = blockIdx.x * C::BN;
+    const int kbase = blockIdx.z * g.k_chunk;
+    const int KC = g.k_chunk >> 6;
+    const int KT = g.K >> 6;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int LDX = g.k_chunk + 8;
+    bf16* Xs = reinterpret_cast<bf16*>(smem_raw);  // [NTERMS][BT][LDX]
+
+    // weight stream of this warp's 16-row block: chunks kbase/64 .. + KC
+    const int gq = lane >> 2;
+    const unsigned char* wp = g.cw + static_cast<std::size_t>(e) * g.cw_stride_e +
+                              (static_cast<std::size_t>((n0 >> 4) + warp) * KT + (kbase >> 6)) * CW_CHUNK;
+    uint4 rc[C::D], rs0[C::D], rs1[C::D];
+    unsigned rb0[C::D], rb1[C::D];
+    auto issue = [&](int slot, int kt) {
+        const unsigned char* ch = wp + static_cast<std::size_t>(kt) * CW_CHUNK;
+        rc[slot] = __ldcs(reinterpret_cast<const uint4*>(ch + lane * 16));
+        rs0[slot] = __ldcs(reinterpret_cast<const uint4*>(ch + 512 + lane * 32));
+        rs1[slot] = __ldcs(reinterpret_cast<const uint4*>(ch + 512 + lane * 32 + 16));
+        rb0[slot] = __ldcs(ch + 1536 + gq);
+        rb1[slot] = __ldcs(ch + 1536 + gq + 8);
+    };
+#pragma unroll
+    for (int u = 0; u < C::D; ++u)
+        if (u < KC) issue(u, u);
+
+    // stage the X slice
+    const int cpr = g.k_chunk >> 3;
+    for (int idx = tid; idx < C::BT * cpr; idx += C::NTH) {
+        const int r = idx / cpr, kc = (idx - r * cpr) * 8;
+        if (r < rows) {
+            const int arow = g.a_rows ? g.a_rows[row0 + r] : row0 + r;
+            const bf16* src = g.X + static_cast<std::size_t>(arow) * g.lda + kbase + kc;
+#pragma unroll
+            for (int p = 0; p < NTERMS; ++p) cp_async16(Xs + (p * C::BT + r) * LDX + kc, src + p * g.x_plane);
         } else {
-            for (int idx = tid; idx < rows * C4; idx += C::NTH) {
-                const int tk = idx / C4, c4 = (idx % C4) * 4;
-                const std::size_t o = static_cast<std::size_t>(row0 + tk) * g.N + n0 + c4;
-                const float4 a = *reinterpret_cast<const float4*>(Cs + tk * C::EPI_LD + c4);
-                const float4 b = *reinterpret_cast<const float4*>(g.bias + n0 + c4);
-                float4 h;
-                h.x = a.x + b.x; h.y = a.y + b.y; h.z = a.z + b.z; h.w = a.w + b.w;
-                if (g.resid) {
-                    const int rrow = g.resid_rows ? g.resid_rows[row0 + tk] : row0 + tk;
-                    const float4 r = *reinterpret_cast<const float4*>(g.resid + static_cast<std::size_t>(rrow) * g.N + n0 + c4);
-                    h.x += r.x; h.y += r.y; h.z += r.z; h.w += r.w;
-                }
-                *reinterpret_cast<float4*>(g.out + o) = h;
-            }
+#pragma unroll
+            for (int p = 0; p < NTERMS; ++p) *reinterpret_cast<uint4*>(Xs + (p * C::BT + r) * LDX + kc) = make_uint4(0, 0, 0, 0);
         }
     }
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const int n8v = (rows + 7) / 8;
+    float acc[1][C::NT8][4];
+#pragma unroll
+    for (int j = 0; j < C::NT8; ++j)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) acc[0][j][q] = 0.f;
+
+    for (int kt0 = 0; kt0 < KC; kt0 += C::D) {
+#pragma unroll
+        for (int u = 0; u < C::D; ++u) {
+            const int kt = kt0 + u;
+            if (kt >= KC) break;
+            unsigned af[4][4];
+            const bool esc = cw_decode_regs(rc[u], rs0[u], rs1[u], rb0[u], rb1[u], af);
+            if (kt + C::D < KC) issue(u, kt + C::D);
+            if (__any_sync(0xffffffffu, esc)) {
+                const std::size_t ci = static_cast<std::size_t>(e) * g.desc_stride_e +
+                                       static_cast<std::size_t>((n0 >> 4) + warp) * KT + (kbase >> 6) + kt;
+                cw_patch(af, __ldg(g.cw_desc + ci), g.cw_exc, lane);
+            }
+            float tmp[C::NT8][4];
+#pragma unroll
+            for (int j = 0; j < C::NT8; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) tmp[j][q] = 0.f;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int col = kt * 64 + ks * 16 + ((lane >> 3) & 1) * 8;
+                if constexpr (C::NT8 >= 2) {
+#pragma unroll
+                    for (int j = 0; j < C::NT8; j += 2) {
+                        if (j >= n8v) break;
+                        const int tok = (j + (lane >> 4)) * 8 + (lane & 7);
+#pragma unroll
+                        for (int p = 0; p < NTERMS; ++p) {
+                            unsigned b[4];
+                            ldsm_x4(b, Xs + (p * C::BT + tok) * LDX + col);
+                            mma_bf16(tmp[j], af[ks], b[0], b[1]);
+                            if (j + 1 < n8v) mma_bf16(tmp[j + 1], af[ks], b[2], b[3]);
+                        }
+                    }
+                } else {
+                    const int tok = lane & 7;
+#pragma unroll
+                    for (int p = 0; p < NTERMS; ++p) {
+                        unsigned b[2];
+                        ldsm_x2(b, Xs + (p * C::BT + tok) * LDX + col);
+                        mma_bf16(tmp[0], af[ks], b[0], b[1]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < C::NT8; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[0][j][q] = __fadd_rn(acc[0][j][q], tmp[j][q]);
+        }
+    }
+    __syncthreads();  // the epilogue reuses the X slice's shared memory
+    tc_epilogue<C, MODE>(g, acc, smem_raw, rows, row0, n0, tid, warp, 0, lane);
 }
 
 // Tile configurations: name, <WN, WT, MT, NT8, BK, ST>  (block = (WN*MT*16) weight rows x (WT*NT8*8) tokens)
-// (the "c" configs stream compressed weights)
+// Last field: weight source (0 BF16 tiles, 1 compressed chunks via shared
+// memory, 2 compressed chunks streamed into registers with ST chunks in flight).
 #define TC_CONFIGS(X)                     \
-    X(A8, 4, 1, 1, 1, 64, 4, false)      /* 64 x 8            */ \
-    X(A16, 4, 1, 1, 2, 64, 3, false)     /* 64 x 16           */ \
-    X(A32, 4, 1, 1, 4, 64, 3, false)     /* 64 x 32           */ \
-    X(A64, 4, 1, 1, 8, 32, 3, false)     /* 64 x 64           */ \
-    X(C64, 2, 2, 2, 4, 32, 3, false)     /* 64 x 64           */ \
-    X(B16, 8, 1, 1, 2, 64, 3, false)     /* 128 x 16, 8 warps */ \
-    X(B32, 8, 1, 1, 4, 64, 3, false)     /* 128 x 32, 8 warps */ \
-    X(B64, 8, 1, 1, 8, 32, 3, false)     /* 128 x 64, 8 warps */ \
-    X(W64, 4, 2, 2, 4, 32, 3, false)     /* 128 x 64          */ \
-    X(W128, 4, 2, 2, 8, 32, 3, false)    /* 128 x 128         */ \
-    X(A8c, 4, 1, 1, 1, 64, 3, true)      /* 64 x 8            */ \
-    X(A8c2, 4, 1, 1, 1, 64, 2, true)     /* 64 x 8            */ \
-    X(A16c, 4, 1, 1, 2, 64, 3, true)     /* 64 x 16           */ \
-    X(A16c2, 4, 1, 1, 2, 64, 2, true)    /* 64 x 16           */ \
-    X(B8c2, 8, 1, 1, 1, 64, 2, true)     /* 128 x 8, 8 warps  */ \
-    X(A32k, 4, 1, 1, 4, 32, 3, false)    /* 64 x 32           */ \
-    X(A48k, 4, 1, 1, 6, 32, 3, false)    /* 64 x 48           */ \
-    X(A64s2, 4, 1, 1, 8, 32, 2, false)   /* 64 x 64           */ \
-    X(C64s2, 2, 2, 2, 4, 32, 2, false)   /* 64 x 64           */ \
-    X(A32c2, 4, 1, 1, 4, 64, 2, true)    /* 64 x 32           */ \
-    X(A48c2, 4, 1, 1, 6, 64, 2, true)    /* 64 x 48           */ \
-    X(A64c2, 4, 1, 1, 8, 64, 2, true)    /* 64 x 64           */ \
-    X(B32c2, 8, 1, 1, 4, 64, 2, true)    /* 128 x 32, 8 warps */ \
-    X(B64c2, 8, 1, 1, 8, 64, 2, true)    /* 128 x 64, 8 warps */
-#define TC_DECL(name, a, b, c, d, e, f, g) using Tc##name = Tc<a, b, c, d, e, f, g>;
+    X(A8, 4, 1, 1, 1, 64, 4, 0)      /* 64 x 8            */ \
+    X(A16, 4, 1, 1, 2, 64, 3, 0)     /* 64 x 16           */ \
+    X(A32, 4, 1, 1, 4, 64, 3, 0)     /* 64 x 32           */ \
+    X(A64, 4, 1, 1, 8, 32, 3, 0)     /* 64 x 64           */ \
+    X(C64, 2, 2, 2, 4, 32, 3, 0)     /* 64 x 64           */ \
+    X(B16, 8, 1, 1, 2, 64, 3, 0)     /* 128 x 16, 8 warps */ \
+    X(B32, 8, 1, 1, 4, 64, 3, 0)     /* 128 x 32, 8 warps */ \
+    X(B64, 8, 1, 1, 8, 32, 3, 0)     /* 128 x 64, 8 warps */ \
+    X(W64, 4, 2, 2, 4, 32, 3, 0)     /* 128 x 64          */ \
+    X(W128, 4, 2, 2, 8, 32, 3, 0)    /* 128 x 128         */ \
+    X(A8c, 4, 1, 1, 1, 64, 3, 1)         /* 64 x 8            */ \
+    X(A8c2, 4, 1, 1, 1, 64, 2, 1)        /* 64 x 8            */ \
+    X(A16c, 4, 1, 1, 2, 64, 3, 1)        /* 64 x 16           */ \
+    X(A16c2, 4, 1, 1, 2, 64, 2, 1)       /* 64 x 16           */ \
+    X(B8c2, 8, 1, 1, 1, 64, 2, 1)        /* 128 x 8, 8 warps  */ \
+    X(A32k, 4, 1, 1, 4, 32, 3, 0)    /* 64 x 32           */ \
+    X(A48k, 4, 1, 1, 6, 32, 3, 0)    /* 64 x 48           */ \
+    X(A64s2, 4, 1, 1, 8, 32, 2, 0)   /* 64 x 64           */ \
+    X(C64s2, 2, 2, 2, 4, 32, 2, 0)   /* 64 x 64           */ \
+    X(A32c2, 4, 1, 1, 4, 64, 2, 1)       /* 64 x 32           */ \
+    X(A48c2, 4, 1, 1, 6, 64, 2, 1)       /* 64 x 48           */ \
+    X(A64c2, 4, 1, 1, 8, 64, 2, 1)       /* 64 x 64           */ \
+    X(B32c2, 8, 1, 1, 4, 64, 2, 1)       /* 128 x 32, 8 warps */ \
+    X(B64c2, 8, 1, 1, 8, 64, 2, 1)       /* 128 x 64, 8 warps */ \
+    X(R8d2, 4, 1, 1, 1, 64, 2, 2)        /* 64 x 8, 2 chunks in flight per warp */ \
+    X(R8d3, 4, 1, 1, 1, 64, 3, 2)        /* 64 x 8            */ \
+    X(R8d4, 4, 1, 1, 1, 64, 4, 2)        /* 64 x 8            */ \
+    X(R16d3, 4, 1, 1, 2, 64, 3, 2)       /* 64 x 16           */ \
+    X(RB8d3, 8, 1, 1, 1, 64, 3, 2)       /* 128 x 8, 8 warps  */ \
+    X(RB16d3, 8, 1, 1, 2, 64, 3, 2)      /* 128 x 16, 8 warps */
+template <int WN, int WT, int MT, int NT8, int BK, int ST, int WM>
+using TcSel = std::conditional_t<WM == 2, Tr<WN, NT8, ST>, Tc<WN, WT, MT, NT8, BK, ST, WM == 1>>;
+#define TC_DECL(name, a, b, c, d, e, f, g) using Tc##name = TcSel<a, b, c, d, e, f, g>;
 TC_CONFIGS(TC_DECL)
 #undef TC_DECL
 
@@ -595,9 +752,17 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
     __shared__ int s_last;
     __shared__ int cnt[NEXP];
     __shared__ int off[NEXP + 1];
+    __shared__ int2 s_ids[T_MAX];
     const int t = blockIdx.x, q = blockIdx.y;
     const int T = gridDim.x;
     const std::size_t o = static_cast<std::size_t>(t) * HID;
+    // router weights do not depend on this layer's activations: load them first
+    float4 gw[4][RV];
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+#pragma unroll
+        for (int i = 0; i < RV; ++i)
+            gw[e][i] = __ldg(reinterpret_cast<const float4*>(gate + static_cast<std::size_t>(4 * q + e) * HID + (threadIdx.x + i * RT) * 4));
     float4 v[RV];
 #pragma unroll
     for (int i = 0; i < RV; ++i) v[i] = *reinterpret_cast<const float4*>(H + o + (threadIdx.x + i * RT) * 4);
@@ -633,11 +798,8 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
     for (int e = 0; e < 4; ++e) {
         float s = 0.f;
 #pragma unroll
-        for (int i = 0; i < RV; ++i) {
-            const int c = (threadIdx.x + i * RT) * 4;
-            const float4 gw = __ldg(reinterpret_cast<const float4*>(gate + static_cast<std::size_t>(4 * q + e) * HID + c));
-            s += v[i].x * gw.x + v[i].y * gw.y + v[i].z * gw.z + v[i].w * gw.w;
-        }
+        for (int i = 0; i < RV; ++i)
+            s += v[i].x * gw[e][i].x + v[i].y * gw[e][i].y + v[i].z * gw[e][i].z + v[i].w * gw[e][i].w;
         a[e] = s;
     }
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -693,6 +855,7 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
             if (e == first) continue;
             if (second < 0 || sc[e] > bv + mc26::ROUTER_TIE_EPS) { second = e; bv = sc[e]; }
         }
+        s_ids[tt] = make_int2(first, second);
         exp_ids[tt] = make_int2(first, second);
     }
     __syncthreads();
@@ -704,7 +867,7 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
         for (int base = 0; base < T; base += 32) {
             const int tt = base + lane;
             bool pred = false;
-            if (tt < T) { const int2 id = __ldcg(&exp_ids[tt]); pred = (id.x == e) || (id.y == e); }
+            if (tt < T) { const int2 id = s_ids[tt]; pred = (id.x == e) || (id.y == e); }
             c += __popc(__ballot_sync(0xffffffffu, pred));
         }
         if (lane == 0) cnt[e] = c;
@@ -731,7 +894,7 @@ __global__ void __launch_bounds__(RT) ln_route_kernel(
             bool pred = false;
             int which = 0;
             if (tt < T) {
-                const int2 id = __ldcg(&exp_ids[tt]);
+                const int2 id = s_ids[tt];
                 pred = (id.x == e) || (id.y == e);
                 which = (id.x == e) ? 0 : 1;
             }
@@ -803,13 +966,35 @@ __global__ void __launch_bounds__(AT) attention_kernel(const float* __restrict__
     const int q0 = item.y, qn = item.z;
     const int npos = sd.pos_begin + q0 + qn;  // keys needed: [0, npos)
     const std::size_t base = (static_cast<std::size_t>(sd.slot) * NLAYER + layer) * MAX_POS * KVDIM + g * HDIM;
-    for (int idx = threadIdx.x; idx < npos * 32; idx += AT) {
+    // cached positions: issue every load before the first shared-memory store so
+    // that all of them are in flight together
+    constexpr int LD_IT = (MAX_POS * 32 + AT - 1) / AT;
+    {
+        float4 kb[LD_IT], vb[LD_IT];
+        const int ncache = min(sd.pos_begin, npos) * 32;
+#pragma unroll
+        for (int it = 0; it < LD_IT; ++it) {
+            const int idx = threadIdx.x + it * AT;
+            if (idx < ncache) {
+                const int pp = idx >> 5, c = (idx & 31) * 4;
+                kb[it] = *reinterpret_cast<const float4*>(kc + base + pp * KVDIM + c);
+                vb[it] = *reinterpret_cast<const float4*>(vc + base + pp * KVDIM + c);
+            }
+        }
+#pragma unroll
+        for (int it = 0; it < LD_IT; ++it) {
+            const int idx = threadIdx.x + it * AT;
+            if (idx < ncache) {
+                const int pp = idx >> 5, c = (idx & 31) * 4;
+                Ks[pp][c] = kb[it].x; Ks[pp][c + 1] = kb[it].y; Ks[pp][c + 2] = kb[it].z; Ks[pp][c + 3] = kb[it].w;
+                *reinterpret_cast<float4*>(&Vs[pp][c]) = vb[it];
+            }
+        }
+    }
+    for (int idx = sd.pos_begin * 32 + threadIdx.x; idx < npos * 32; idx += AT) {
         const int pp = idx >> 5, c = (idx & 31) * 4;
         float4 k4, v4;
-        if (pp < sd.pos_begin) {
-            k4 = *reinterpret_cast<const float4*>(kc + base + pp * KVDIM + c);
-            v4 = *reinterpret_cast<const float4*>(vc + base + pp * KVDIM + c);
-        } else {
+        {
             const int t = sd.tok_begin + pp - sd.pos_begin;
             const float* row = QKV + static_cast<std::size_t>(t) * QKVDIM;
             const float4 x = *reinterpret_cast<const float4*>(row + QDIM + g * HDIM + c);
@@ -960,12 +1145,22 @@ __global__ void __launch_bounds__(1024) argmax_kernel(const float* __restrict__ 
 // ---------------------------------------------------------------------------
 template <class C>
 void set_tc_attr() {
+    if constexpr (C::REG) {
+        CK(cudaFuncSetAttribute(cwr_gemm_kernel<C, 0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM_MAX));
+        CK(cudaFuncSetAttribute(cwr_gemm_kernel<C, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM_MAX));
+        CK(cudaFuncSetAttribute(cwr_gemm_kernel<C, 2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM_MAX));
+        CK(cudaFuncSetAttribute(cwr_gemm_kernel<C, 0, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM_MAX));
+        CK(cudaFuncSetAttribute(cwr_gemm_kernel<C, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM_MAX));
+        CK(cudaFuncSetAttribute(cwr_gemm_kernel<C, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM_MAX));
+        return;
+    } else {
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 0, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
     CK(cudaFuncSetAttribute(tc_gemm_kernel<C, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+    }
 }
 void set_all_tc_attrs() {
 #define TC_ATTR(name, a, b, c, d, e, f, g) set_tc_attr<Tc##name>();
@@ -993,6 +1188,20 @@ CfgInfo cfg_info(Cfg c) {
 template <class C>
 void launch_tc(int mode, int terms, const TcArgs& a, int grid_y, int splits, cudaStream_t st) {
     dim3 grid(a.N / C::BN, grid_y, splits);
+    if constexpr (C::REG) {
+        const int sm = C::smem_bytes(a.k_chunk);
+        if (sm > C::SMEM_MAX) throw std::runtime_error("register-streamed GEMM: K slice too large");
+        if (terms == 1) {
+            if (mode == 0) cwr_gemm_kernel<C, 0, 1><<<grid, C::NTH, sm, st>>>(a);
+            else if (mode == 1) cwr_gemm_kernel<C, 1, 1><<<grid, C::NTH, sm, st>>>(a);
+            else cwr_gemm_kernel<C, 2, 1><<<grid, C::NTH, sm, st>>>(a);
+        } else {
+            if (mode == 0) cwr_gemm_kernel<C, 0, 2><<<grid, C::NTH, sm, st>>>(a);
+            else if (mode == 1) cwr_gemm_kernel<C, 1, 2><<<grid, C::NTH, sm, st>>>(a);
+            else cwr_gemm_kernel<C, 2, 2><<<grid, C::NTH, sm, st>>>(a);
+        }
+        return;
+    } else
     if (terms == 1) {
         if (mode == 0) tc_gemm_kernel<C, 0, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
         else if (mode == 1) tc_gemm_kernel<C, 1, 1><<<grid, C::NTH, C::SMEM, st>>>(a);
@@ -1021,11 +1230,11 @@ constexpr int BUCKET_MAX[NBUCKET] = {1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128
 struct Choice { Cfg cfg; int splits; };
 // BEGIN GEMM_TABLE
 constexpr Choice GEMM_TABLE[5][NBUCKET] = {
-    {{Cfg::A8c2, 16}, {Cfg::A8c2, 8}, {Cfg::A8c2, 8}, {Cfg::A8c2, 8}, {Cfg::A16c2, 4}, {Cfg::A16c2, 4}, {Cfg::A32k, 4}, {Cfg::B32c2, 16}, {Cfg::A64s2, 8}, {Cfg::B32c2, 8}, {Cfg::A48k, 8}, {Cfg::C64s2, 16}, {Cfg::A64s2, 16}, {Cfg::C64s2, 16}, {Cfg::A64s2, 8}, {Cfg::A64s2, 8}, {Cfg::C64s2, 8}},
-    {{Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A16, 1}, {Cfg::A16, 1}, {Cfg::A32k, 2}, {Cfg::A32k, 2}, {Cfg::A48k, 2}, {Cfg::C64s2, 2}, {Cfg::A48k, 1}, {Cfg::C64s2, 1}, {Cfg::C64, 2}, {Cfg::A64, 2}, {Cfg::A64s2, 1}, {Cfg::A64s2, 2}, {Cfg::A64, 1}},
-    {{Cfg::A8c2, 8}, {Cfg::A8c2, 8}, {Cfg::A8c2, 4}, {Cfg::A8c2, 2}, {Cfg::A8c2, 2}, {Cfg::A8c2, 2}, {Cfg::A8c2, 2}, {Cfg::B8c2, 2}, {Cfg::A8c2, 1}, {Cfg::A16c, 1}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::B32c2, 8}, {Cfg::A64s2, 4}, {Cfg::A64s2, 4}, {Cfg::A64s2, 4}, {Cfg::C64s2, 2}},
-    {{Cfg::A8c, 1}, {Cfg::A8c2, 1}, {Cfg::B8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::B8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::A16c2, 1}, {Cfg::A32c2, 1}, {Cfg::A32c2, 1}, {Cfg::B32c2, 1}, {Cfg::A64s2, 1}, {Cfg::A64s2, 1}, {Cfg::A64s2, 1}, {Cfg::A64s2, 1}},
-    {{Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 2}, {Cfg::A48k, 4}, {Cfg::A64, 4}, {Cfg::A48k, 2}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}}
+    {{Cfg::R8d2, 8}, {Cfg::R8d2, 8}, {Cfg::R8d2, 8}, {Cfg::R8d3, 8}, {Cfg::A16c2, 4}, {Cfg::A16c2, 4}, {Cfg::A32c2, 8}, {Cfg::B32c2, 16}, {Cfg::A64s2, 8}, {Cfg::C64, 8}, {Cfg::B32c2, 16}, {Cfg::C64s2, 16}, {Cfg::A64s2, 16}, {Cfg::A64s2, 16}, {Cfg::A64s2, 16}, {Cfg::A64s2, 16}, {Cfg::A64s2, 16}},
+    {{Cfg::R8d3, 8}, {Cfg::RB8d3, 4}, {Cfg::R8d3, 8}, {Cfg::RB8d3, 4}, {Cfg::R8d2, 8}, {Cfg::A16, 1}, {Cfg::A32k, 2}, {Cfg::A32k, 2}, {Cfg::A48k, 2}, {Cfg::C64s2, 2}, {Cfg::A48k, 1}, {Cfg::C64s2, 1}, {Cfg::A64s2, 2}, {Cfg::A64s2, 2}, {Cfg::A64s2, 2}, {Cfg::A64s2, 2}, {Cfg::A64s2, 2}},
+    {{Cfg::R8d2, 4}, {Cfg::R8d2, 8}, {Cfg::R8d2, 8}, {Cfg::R8d2, 16}, {Cfg::R8d2, 8}, {Cfg::R8d2, 8}, {Cfg::A8c2, 2}, {Cfg::B8c2, 2}, {Cfg::A8c2, 1}, {Cfg::A16c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 4}},
+    {{Cfg::R8d2, 1}, {Cfg::RB8d3, 1}, {Cfg::R8d2, 1}, {Cfg::R8d2, 1}, {Cfg::A8c2, 1}, {Cfg::A8c2, 1}, {Cfg::R8d2, 1}, {Cfg::RB8d3, 1}, {Cfg::RB8d3, 1}, {Cfg::A16c2, 1}, {Cfg::B32c2, 1}, {Cfg::A32c2, 1}, {Cfg::A32c2, 1}, {Cfg::A32c2, 1}, {Cfg::A32c2, 1}, {Cfg::A32c2, 1}, {Cfg::A32c2, 1}},
+    {{Cfg::R8d3, 4}, {Cfg::R8d4, 4}, {Cfg::A8c2, 4}, {Cfg::A8c2, 4}, {Cfg::A32c2, 4}, {Cfg::A16c, 4}, {Cfg::A32c2, 4}, {Cfg::A32c2, 2}, {Cfg::A48k, 4}, {Cfg::A64, 4}, {Cfg::A48k, 2}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}, {Cfg::C64, 4}}
 };
 // END GEMM_TABLE
 
@@ -1039,8 +1248,11 @@ int g_copy_blocks = 8;  // blocks per logits row of the host copy
 bool g_use_cw = true;  // MC_CW=0 maps every compressed config to its BF16 counterpart (A/B testing)
 Cfg plain_cfg(Cfg c) {
     switch (c) {
-    case Cfg::A8c: case Cfg::A8c2: case Cfg::B8c2: return Cfg::A8;
-    case Cfg::A16c: case Cfg::A16c2: return Cfg::A16;
+    case Cfg::A8c: case Cfg::A8c2: case Cfg::B8c2: case Cfg::R8d2: case Cfg::R8d3: case Cfg::R8d4: case Cfg::RB8d3: return Cfg::A8;
+    case Cfg::A16c: case Cfg::A16c2: case Cfg::R16d3: case Cfg::RB16d3: return Cfg::A16;
+    case Cfg::A32c2: case Cfg::B32c2: return Cfg::A32;
+    case Cfg::A48c2: return Cfg::A48k;
+    case Cfg::A64c2: case Cfg::B64c2: return Cfg::A64;
     default: return c;
     }
 }
